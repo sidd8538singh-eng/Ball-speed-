@@ -17,6 +17,15 @@ import os
 import sys
 import cv2
 import numpy as np
+import logging
+
+logger = logging.getLogger("CricketBallSpeed.FinalVideo")
+
+# Logo shown on every frame of the final video (top-right). Put your logo here.
+# A PNG with a transparent background works best. If the file is missing, no logo is drawn.
+DEFAULT_LOGO_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "logo.png"
+)
 
 
 class FinalVideoRenderer:
@@ -30,13 +39,17 @@ class FinalVideoRenderer:
         margin_left_ratio: float = 0.035,   # ~67px at 1080p
         margin_top_ratio: float = 0.065,    # ~70px at 1080p (safe broadcast margin, not touching top)
         badge_width_ratio: float = 0.170,   # ~326px at 1080p
-        badge_height_ratio: float = 0.090   # ~97px at 1080p
+        badge_height_ratio: float = 0.090,  # ~97px at 1080p
+        size_scale: float = 1.8,            # overall size of the speed box (1.0 = old small size)
+        logo_width_ratio: float = 0.30      # logo width as a fraction of the shorter video side
     ):
         self.freeze_sec = max(0.0, float(freeze_seconds))
         self.ml_ratio = margin_left_ratio
         self.mt_ratio = margin_top_ratio
         self.bw_ratio = badge_width_ratio
         self.bh_ratio = badge_height_ratio
+        self.size_scale = max(0.3, float(size_scale))
+        self.logo_width_ratio = max(0.05, float(logo_width_ratio))
 
     def compute_badge_rect(self, frame_w: int, frame_h: int) -> Tuple[int, int, int, int]:
         """Computes resolution-independent upper-left badge coordinates."""
@@ -45,6 +58,65 @@ class FinalVideoRenderer:
         bw = max(240, int(round(frame_w * self.bw_ratio)))
         bh = max(80, int(round(frame_h * self.bh_ratio)))
         return bx, by, bw, bh
+
+    def prepare_logo(self, logo_path: Optional[str], frame_w: int, frame_h: int) -> Optional[Dict[str, Any]]:
+        """
+        Loads the logo once, trims its empty margins and scales it for this video.
+        Returns None (no logo) if the file is missing or unreadable.
+        Placement: top-right, level with the speed box, with the same side margin.
+        """
+        if not logo_path or not os.path.isfile(logo_path):
+            logger.warning(f"Logo file not found, video will have no logo: {logo_path}")
+            return None
+        img = cv2.imread(logo_path, cv2.IMREAD_UNCHANGED)
+        if img is None:
+            logger.warning(f"Could not read logo file: {logo_path}")
+            return None
+
+        if img.ndim == 2:
+            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        if img.shape[2] == 4:
+            bgr = img[:, :, :3].astype(np.float32)
+            alpha = img[:, :, 3].astype(np.float32) / 255.0
+        else:
+            bgr = img[:, :, :3].astype(np.float32)
+            alpha = np.ones(img.shape[:2], dtype=np.float32)
+
+        # Trim fully transparent margins so the logo fills its box
+        ys, xs = np.where(alpha > 0.04)
+        if len(xs) == 0:
+            return None
+        pad = max(2, int(0.02 * max(xs.max() - xs.min(), ys.max() - ys.min())))
+        y0, y1 = max(0, ys.min() - pad), min(alpha.shape[0], ys.max() + pad + 1)
+        x0, x1 = max(0, xs.min() - pad), min(alpha.shape[1], xs.max() + pad + 1)
+        bgr, alpha = bgr[y0:y1, x0:x1], alpha[y0:y1, x0:x1]
+
+        # Scale to the video (never wider than 45% of the frame)
+        target_w = int(round(self.logo_width_ratio * min(frame_w, frame_h)))
+        target_w = max(40, min(target_w, int(frame_w * 0.45)))
+        target_h = max(1, int(round(target_w * bgr.shape[0] / bgr.shape[1])))
+
+        # Resize colour weighted by alpha (premultiplied) to avoid dark fringes around the edges
+        premult = cv2.resize(bgr * alpha[:, :, None], (target_w, target_h), interpolation=cv2.INTER_AREA)
+        alpha_s = cv2.resize(alpha, (target_w, target_h), interpolation=cv2.INTER_AREA)
+
+        bx, by, _, _ = self.compute_badge_rect(frame_w, frame_h)
+        x = max(0, min(frame_w - bx - target_w, frame_w - target_w))
+        y = max(0, min(by, frame_h - target_h))
+        return {
+            "x": x, "y": y, "w": target_w, "h": target_h,
+            "premult": premult.astype(np.float32),
+            "inv_alpha": (1.0 - alpha_s)[:, :, None].astype(np.float32),
+        }
+
+    @staticmethod
+    def draw_logo(frame: np.ndarray, logo: Dict[str, Any]) -> np.ndarray:
+        """Blends the prepared logo onto the frame (in place)."""
+        x, y, w, h = logo["x"], logo["y"], logo["w"], logo["h"]
+        roi = frame[y:y + h, x:x + w]
+        blended = logo["premult"] + logo["inv_alpha"] * roi.astype(np.float32)
+        frame[y:y + h, x:x + w] = np.clip(blended, 0, 255).astype(np.uint8)
+        return frame
 
     def render_badge(
         self,
@@ -67,7 +139,7 @@ class FinalVideoRenderer:
 
         # Scale from the longer side (1920 px = 1.0): identical to the old look for landscape
         # video, and a sensible size for portrait (phone) video.
-        s = max(w, h) / 1920.0
+        s = (max(w, h) / 1920.0) * self.size_scale
 
         has_speed = "NOT MEASURED" not in speed_text
         date_font = cv2.FONT_HERSHEY_SIMPLEX
@@ -123,7 +195,8 @@ def generate_final_video(
     freeze_last_frame_seconds: float = 1.5,
     custom_timestamp_str: Optional[str] = None,
     release_frame_index: Optional[int] = None,
-    show_delay_after_release_sec: float = 1.0
+    show_delay_after_release_sec: float = 1.0,
+    logo_path: Optional[str] = DEFAULT_LOGO_PATH
 ) -> str:
     """
     Renders the broadcast final video showing ONLY bowling speed and date/time.
@@ -164,6 +237,7 @@ def generate_final_video(
             writer = cv2.VideoWriter(output_video_path, fourcc, out_fps, (w, h))
 
         renderer = FinalVideoRenderer(freeze_seconds=freeze_last_frame_seconds)
+        logo = renderer.prepare_logo(logo_path, w, h)
 
         # Resolve measurement status (decoupled from specific types)
         status_text = "MEASURED"
@@ -211,6 +285,8 @@ def generate_final_video(
                 break
             if frame.shape[1] != w or frame.shape[0] != h:
                 frame = cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA)
+            if logo is not None:
+                renderer.draw_logo(frame, logo)   # logo on every frame, from the first to the last
             if frame_idx >= badge_start_frame:
                 rendered = renderer.render_badge(
                     frame, speed_str, time_str, is_measured=is_measured, status=status_text
