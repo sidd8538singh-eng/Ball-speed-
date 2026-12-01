@@ -25,9 +25,9 @@ class CalibrationValidator:
         self,
         min_camera_height_m: float = 0.30,
         max_camera_height_m: float = 4.50,
-        min_distance_behind_m: float = 0.0,
-        max_distance_behind_m: float = 6.0,
-        max_lateral_offset_m: float = 2.50,
+        min_distance_behind_m: Optional[float] = 0.0,
+        max_distance_behind_m: Optional[float] = None,
+        max_lateral_offset_m: Optional[float] = None,
         max_mean_reprojection_px: float = 5.0,
         max_single_point_reprojection_px: float = 9.0,
         max_vertical_tilt_deg: float = 15.0,
@@ -136,23 +136,20 @@ class CalibrationValidator:
                 f"Solved camera height {cam_h:.2f}m is outside plausible setup range [{self.min_height}, {self.max_height}]m."
             )
 
-        if not (self.min_dist < cam_dist <= self.max_dist):
+        if self.min_dist is not None and cam_dist < self.min_dist:
             failures.append(
-                f"INVALID_CAMERA_SETUP: Solved camera setback {cam_dist:.2f}m is outside valid behind-stumps range (0, {self.max_dist}]m."
+                f"INVALID_CAMERA_SETUP: Camera must be behind near wicket (distance={cam_dist:.2f}m < {self.min_dist:.2f}m)."
             )
 
-        if abs(cam_lat) > self.max_lat:
+        if self.max_lat is not None and abs(cam_lat) > self.max_lat:
             failures.append(
                 f"Solved camera lateral offset {cam_lat:.2f}m exceeds max off-axis limit (+-{self.max_lat}m)."
             )
 
-        # Optical axis check: camera must be pointing forward down-pitch (+Y in world)
-        # Looking vector in world coordinates: R^T * [0, 0, 1]^T
+        # Optical axis finite sanity check
         look_dir = camera.R.T @ np.array([0.0, 0.0, 1.0])
-        if look_dir[1] <= 0.3:
-            failures.append(
-                f"Camera optical axis is not directed down the pitch (look vector Y = {look_dir[1]:.2f} <= 0.3)."
-            )
+        if not np.all(np.isfinite(look_dir)):
+            failures.append("Camera optical axis direction is non-finite.")
 
         # Orthogonality check
         ortho_ok, roll_deg, ortho_fails = self.validate_wicket_orthogonality(camera)

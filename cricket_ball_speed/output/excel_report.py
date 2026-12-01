@@ -54,6 +54,20 @@ EXCEL_HEADERS = [
 ]
 
 
+FRAME_HEADERS = [
+    "Frame Index",
+    "Timestamp (s)",
+    "Frame Status",
+    "Observation Status",
+    "Track ID",
+    "Refined Center (u, v)",
+    "Tracked Center (u, v)",
+    "Confidence",
+    "Is Real Detection",
+    "Rejection Reason",
+]
+
+
 class ExcelReportWriter:
     """Writes and appends delivery results to a styled Excel workbook."""
 
@@ -63,7 +77,42 @@ class ExcelReportWriter:
         self.wb = openpyxl.Workbook()
         self.ws = self.wb.active
         self.ws.title = "Delivery Speed Audit"
+        self.ws_frames = self.wb.create_sheet(title="Frame-by-Frame")
         self._setup_headers()
+        self._setup_frame_headers()
+
+    def _setup_frame_headers(self):
+        header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+        header_fill = PatternFill(start_color="2F5597", end_color="2F5597", fill_type="solid")
+        header_align = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        self.ws_frames.row_dimensions[1].height = 24
+        for col_idx, header in enumerate(FRAME_HEADERS, start=1):
+            cell = self.ws_frames.cell(row=1, column=col_idx, value=header)
+            cell.font = header_font
+            cell.fill = header_fill
+            cell.alignment = header_align
+
+    def add_frame_rows(self, frame_records: List[Dict[str, Any]]):
+        """Appends frame-level telemetry records to the Frame-by-Frame worksheet."""
+        for rec in frame_records:
+            row_idx = self.ws_frames.max_row + 1
+            rc = rec.get("refined_center")
+            tc = rec.get("tracked_center")
+            vals = [
+                rec.get("frame_index"),
+                rec.get("timestamp_sec"),
+                rec.get("frame_status"),
+                rec.get("observation_status"),
+                rec.get("track_id") if rec.get("track_id") is not None else "N/A",
+                f"{rc[0]}, {rc[1]}" if rc else "N/A",
+                f"{tc[0]}, {tc[1]}" if tc else "N/A",
+                rec.get("confidence") if rec.get("confidence") is not None else "N/A",
+                bool(rec.get("is_real_detection", False)),
+                rec.get("rejection_reason") or "-",
+            ]
+            for col_idx, val in enumerate(vals, start=1):
+                cell = self.ws_frames.cell(row=row_idx, column=col_idx, value=val)
+                cell.alignment = Alignment(horizontal="center", vertical="center")
 
     def _setup_headers(self):
         header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
@@ -123,7 +172,7 @@ class ExcelReportWriter:
             round(float(ref_speed), 2) if ref_speed is not None else "N/A",
             round(float(radar_speed), 2) if radar_speed is not None else "N/A",
             round(float(calc_speed), 2) if (calc_speed is not None and is_measured) else "NOT_MEASURED",
-            round(float(c1c2_speed), 2) if (c1c2_speed is not None and is_measured) else "N/A",
+            round(float(c1c2_speed), 2) if (c1c2_speed is not None and (is_measured or row_data.get("c1_c2_speed_status") == "MEASURED")) else "N/A",
             diff if diff is not None else "N/A",
             abs_err if abs_err is not None else "N/A",
             variance if variance is not None else "N/A",

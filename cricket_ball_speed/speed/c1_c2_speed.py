@@ -114,8 +114,11 @@ class C1C2SpeedCalculator:
                 selection_logs=logs,
             )
 
-        # Filter points that occur after release with meaningful time delta (> 20ms)
-        post_pts = [p for p in fitted_points if p.timestamp_sec > (t1_sec + 0.02)]
+        # Filter strictly real sensor observations occurring after release with meaningful dt (> 20ms)
+        post_pts = [
+            p for p in fitted_points
+            if getattr(p, "is_real_detection", False) and p.timestamp_sec > (t1_sec + 0.02)
+        ]
         logs.append(f"Found {len(post_pts)} post-release 3D points (dt > 0.02s).")
 
         if not post_pts:

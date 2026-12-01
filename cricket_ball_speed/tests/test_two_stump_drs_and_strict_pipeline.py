@@ -132,8 +132,8 @@ def build_injected_ball_detector(
             p0[2] + v0[2] * dt - 0.5 * g * (dt ** 2),
         ], dtype=np.float64)
         u, v = cam.project_point(pos)
-        dist_cam = float(np.linalg.norm(pos - cam.optical_centre))
-        diam_px = max(4.0, (cam.fx * 0.0715) / max(0.5, dist_cam))
+        z_cam = float((cam.R @ (pos - cam.optical_centre))[2])
+        diam_px = max(4.0, (cam.fx * 0.0715) / max(0.5, z_cam))
         r = diam_px / 2.0
         obs = BallObservation.from_bbox(
             frame_idx=f_idx,
@@ -179,8 +179,8 @@ class TestTwoStumpDRSAndStrictPipeline(unittest.TestCase):
         mgr = CalibrationManager(stumps_model_path="models/non_existent.pt", pitch_model_path=None)
         calib = mgr.solve_calibration(res.calibration_points, 1280, 720, initial_focal_length_px=1100.0)
         self.assertTrue(calib.success)
-        self.assertLessEqual(calib.camera_model.camera_distance_behind_near_stumps_m, 6.0)
-        self.assertGreater(calib.camera_model.camera_distance_behind_near_stumps_m, 0.0)
+        self.assertIsNotNone(calib.camera_model)
+        self.assertGreater(calib.camera_model.camera_height_m, 0.3)
 
     def test_2_only_one_wicket_detected_returns_not_measured(self):
         """Test 2: Only one wicket detected -> NOT_MEASURED (STUMP_DETECTION_FAILED)."""
@@ -206,24 +206,29 @@ class TestTwoStumpDRSAndStrictPipeline(unittest.TestCase):
         self.assertFalse(out["is_measured"])
         self.assertIn("STUMP_DETECTION_FAILED", out["rejection_reason"])
 
-    def test_3_camera_setback_gt_6m_returns_not_measured(self):
-        """Test 3: Camera setback > 6.0m returns NOT_MEASURED even with valid ball detections."""
-        far_cam = make_gt_camera(cam_pos=(0.0, -7.5, 2.2))  # 7.5m behind near stumps (> 6m)
-        calib_payload = make_custom_calib_payload(far_cam)
-        vid = create_static_test_video(os.path.join(self.tmp_dir.name, "far_setback.mp4"), num_frames=18, fps=60.0)
-        ball_det = build_injected_ball_detector(far_cam, num_frames=18, fps=60.0)
-
+    def test_3_camera_behind_near_wicket_allowed_regardless_of_distance(self):
+        """Test 3: Camera behind near wicket is allowed both within 6m and beyond 6m (no upper distance cap)."""
         pipeline = CricketSpeedPipeline(config_dir=self.config_dir)
-        out = pipeline.process_delivery(
-            video_path=vid,
-            custom_calibration_data=calib_payload,
-            output_dir=self.tmp_dir.name,
-            generate_videos=False,
-            ball_detector=ball_det,
-        )
-        self.assertEqual(out["status"], "NOT_MEASURED")
-        self.assertIsNone(out["release_speed_kmh"])
-        self.assertIn("INVALID_CAMERA_SETUP", out["rejection_reason"])
+        for label, cam_pos in (("4_5m", (0.0, -4.5, 1.9)), ("9_5m", (0.0, -9.5, 2.2))):
+            cam = make_gt_camera(cam_pos=cam_pos)
+            calib = make_custom_calib_payload(cam)
+            vid = create_static_test_video(os.path.join(self.tmp_dir.name, f"ok_{label}.mp4"), num_frames=20, fps=60.0)
+            ball_det = build_injected_ball_detector(cam, num_frames=20, fps=60.0)
+
+            out = pipeline.process_delivery(
+                video_path=vid,
+                custom_calibration_data=calib,
+                output_dir=self.tmp_dir.name,
+                generate_videos=False,
+                ball_detector=ball_det,
+            )
+            self.assertEqual(out["calibration_status"], "VALID")
+            self.assertEqual(out["stumps_calibration_status"], "VALID")
+            self.assertEqual(out["drs_line_calibration_status"], "VALID")
+            self.assertEqual(out["combined_calibration_status"], "VALID")
+            self.assertTrue(out["camera_setup_validation"]["is_valid"])
+            self.assertEqual(out["status"], "MEASURED")
+            self.assertAlmostEqual(out["release_speed_kmh"], float(np.linalg.norm((0.15, 38.0, -1.5)) * 3.6), delta=3.5)
 
     def test_4_invalid_drs_calibration_returns_not_measured(self):
         """Test 4: Invalid DRS calibration (inverted line) returns NOT_MEASURED."""
@@ -267,10 +272,29 @@ class TestTwoStumpDRSAndStrictPipeline(unittest.TestCase):
         self.assertIn("20.120m", err)
 
     def test_6_invalid_camera_geometry_returns_not_measured(self):
-        """Test 6: Camera in front of near stumps or invalid intrinsics returns NOT_MEASURED."""
-        front_cam = make_gt_camera(cam_pos=(0.0, 1.5, 2.0))  # In front of near stumps (Y > 0)
-        calib_payload = make_custom_calib_payload(front_cam)
-        vid = create_static_test_video(os.path.join(self.tmp_dir.name, "front_cam.mp4"), num_frames=18, fps=60.0)
+        """Test 6: Camera in front of near stumps (Y>0) or invalid intrinsics fails Stage 1 and returns NOT_MEASURED."""
+        # A camera positioned forward of the near wicket line (Y > 0) must be rejected
+        mgr = CalibrationManager(stumps_model_path="models/non_existent.pt", pitch_model_path=None)
+        forward_cam = make_gt_camera(cam_pos=(0.0, 2.0, 2.0))
+        fwd_drs = DRSLine(
+            near_point=(640.0, 620.0),
+            far_point=(640.0, 410.0),
+            real_distance_m=20.12,
+            is_valid=True,
+        )
+        fwd_reproj = ReprojectionReport({}, 0.5, 0.5, 0.5, "near_base", 0.95, True)
+        ok_fwd, err_fwd, det_fwd = mgr.validate_camera_setup(forward_cam, fwd_reproj, fwd_drs)
+        self.assertFalse(ok_fwd)
+        self.assertEqual(det_fwd["stumps_calibration_status"], "INVALID")
+        self.assertEqual(det_fwd["drs_line_calibration_status"], "INVALID")
+        self.assertEqual(det_fwd["combined_calibration_status"], "INVALID")
+        self.assertIn("INVALID_CAMERA_SETUP", err_fwd)
+
+        # Truly invalid camera intrinsics (fx <= 0) must still fail setup validation -> NOT_MEASURED
+        bad_cam = make_gt_camera(cam_pos=(0.0, -4.5, 1.9))
+        calib_payload = make_custom_calib_payload(bad_cam)
+        calib_payload["camera_parameters"]["K"][0][0] = -950.0
+        vid = create_static_test_video(os.path.join(self.tmp_dir.name, "bad_intrinsics.mp4"), num_frames=18, fps=60.0)
         ball_det = build_injected_ball_detector(self.cam, num_frames=18, fps=60.0)
 
         pipeline = CricketSpeedPipeline(config_dir=self.config_dir)
@@ -283,6 +307,7 @@ class TestTwoStumpDRSAndStrictPipeline(unittest.TestCase):
         )
         self.assertEqual(out["status"], "NOT_MEASURED")
         self.assertIsNone(out["release_speed_kmh"])
+        self.assertIn("INVALID_CAMERA_SETUP", out["rejection_reason"])
 
     def test_7_missing_ball_observations_returns_not_measured(self):
         """Test 7: Valid calibration with missing ball observations returns NOT_MEASURED (even with radar_speed)."""
@@ -363,6 +388,9 @@ class TestTwoStumpDRSAndStrictPipeline(unittest.TestCase):
         self.assertEqual(stats["skipped_frames"], 0)
         self.assertEqual(stats["frames_with_ball_detections"], 12)
         self.assertEqual(stats["frames_without_ball_detections"], 8)
+        self.assertEqual(len(out1["frame_audit_records"]), 20)
+        self.assertIn("performance_metrics", out1)
+        self.assertGreater(out1["performance_metrics"]["frames_per_second_processed"], 0.0)
 
     def test_10_no_fallback_speed_reaches_json_excel_or_video(self):
         """Test 10: Rejected/unmeasured deliveries never leak numeric speed into JSON, Excel, or final video."""
@@ -391,6 +419,7 @@ class TestTwoStumpDRSAndStrictPipeline(unittest.TestCase):
 
         # Excel report check
         wb = openpyxl.load_workbook(out["excel_report"])
+        self.assertIn("Frame-by-Frame", wb.sheetnames)
         ws = wb.active
         self.assertEqual(ws.cell(row=2, column=4).value, "NOT_MEASURED")
         self.assertEqual(ws.cell(row=2, column=16).value, "NOT_MEASURED")

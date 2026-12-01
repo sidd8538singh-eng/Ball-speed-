@@ -173,9 +173,10 @@ class CameraCalibrator:
 
             R, _ = cv2.Rodrigues(rvec)
             c_world = (-R.T @ tvec).flatten()
+            pts_cam = R @ obj_pts.T + tvec
 
-            # Physical check: camera must be behind near stumps (Y < 0) and above ground (Z > 0)
-            if c_world[1] > 0.0 or c_world[2] < 0.5:
+            # Physical check: all landmarks in front of camera and camera elevated above ground
+            if c_world[2] < 0.3 or np.any(pts_cam[2] <= 0.0):
                 continue
 
             proj, _ = cv2.projectPoints(obj_pts, rvec, tvec, K_cand, None)

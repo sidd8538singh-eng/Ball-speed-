@@ -57,6 +57,9 @@ def generate_json_report(
     reconstructed_3d_points: Optional[Any] = None,
     processing_stats: Optional[Dict[str, Any]] = None,
     calibration_meta: Optional[Dict[str, Any]] = None,
+    frame_audit_records: Optional[List[Dict[str, Any]]] = None,
+    tracking_summary: Optional[Dict[str, Any]] = None,
+    performance_metrics: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
     Serializes complete delivery analysis to a structured JSON audit document.
@@ -90,21 +93,62 @@ def generate_json_report(
     traj_dict = _to_serializable(trajectory_result)
 
     # 6. Speed Measurements (strict: never write fabricated/unmeasured speed)
+    meas_val = (
+        extra_info.get("measurement_validity", {})
+        if isinstance(extra_info, dict)
+        else {}
+    )
+    model_avail = (
+        extra_info.get("model_availability", {})
+        if isinstance(extra_info, dict)
+        else {}
+    )
+    calib_val = (
+        extra_info.get("calibration_validity", {})
+        if isinstance(extra_info, dict)
+        else {}
+    )
+    c1_c2_valid_obj = bool(
+        c1_c2_result is not None
+        and getattr(c1_c2_result, "is_valid", True)
+        and getattr(c1_c2_result, "status", "MEASURED") == "MEASURED"
+    )
+    c1_c2_measured_flag = bool(
+        c1_c2_valid_obj
+        and (
+            (is_measured and meas_val.get("c1_c2_measured", True))
+            or bool(meas_val.get("c1_c2_measured", False))
+        )
+    )
     if is_measured:
         speed_meas: Dict[str, Any] = {
             "status": "MEASURED",
+            "release_speed_status": meas_val.get("release_speed_status", "MEASURED"),
+            "c1_c2_speed_status": meas_val.get("c1_c2_speed_status", "MEASURED" if c1_c2_measured_flag else "NOT_MEASURED"),
+            "release_rejection_reason": meas_val.get("release_rejection_reason"),
+            "c1_c2_rejection_reason": meas_val.get("c1_c2_rejection_reason"),
             "release_speed": _to_serializable(release_speed),
-            "c1_c2_speed": _to_serializable(c1_c2_result),
+            "c1_c2_speed": _to_serializable(c1_c2_result) if c1_c2_measured_flag else None,
             "framewise_speed": _to_serializable(framewise_report),
         }
     else:
         speed_meas = {
             "status": "NOT_MEASURED",
+            "release_speed_status": meas_val.get("release_speed_status", "NOT_MEASURED"),
+            "c1_c2_speed_status": meas_val.get("c1_c2_speed_status", "MEASURED" if c1_c2_measured_flag else "NOT_MEASURED"),
             "rejection_reason": qc_dict.get("rejection_reason") or "NOT_MEASURED",
+            "release_rejection_reason": meas_val.get("release_rejection_reason") or qc_dict.get("rejection_reason") or "NOT_MEASURED",
+            "c1_c2_rejection_reason": meas_val.get("c1_c2_rejection_reason"),
             "release_speed": None,
-            "c1_c2_speed": None,
+            "c1_c2_speed": _to_serializable(c1_c2_result) if c1_c2_measured_flag else None,
             "framewise_speed": None,
         }
+    if model_avail:
+        speed_meas["model_availability"] = _to_serializable(model_avail)
+    if calib_val:
+        speed_meas["calibration_validity"] = _to_serializable(calib_val)
+    if meas_val:
+        speed_meas["measurement_validity"] = _to_serializable(meas_val)
 
     # 7. Uncertainty package
     uncertainty_dict: Dict[str, Any] = {}
@@ -164,6 +208,9 @@ def generate_json_report(
         "uncertainty": uncertainty_dict,
         "calibration": calib_dict,
         "processing_stats": _to_serializable(processing_stats) if processing_stats is not None else {},
+        "frame_audit_records": _to_serializable(frame_audit_records) if frame_audit_records is not None else [],
+        "tracking_summary": _to_serializable(tracking_summary) if tracking_summary is not None else {},
+        "performance_metrics": _to_serializable(performance_metrics) if performance_metrics is not None else {},
         "extra_info": _to_serializable(extra_info) or {},
     }
 

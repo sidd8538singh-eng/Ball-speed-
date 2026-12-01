@@ -98,6 +98,9 @@ class FramewiseSpeedCalculator:
             dist = float(np.linalg.norm(diff))
             speed_m_s = dist / dt
             speed_km_h = speed_m_s * 3.6
+            pos_unc = float(np.hypot(p1.total_uncertainty_m, p2.total_uncertainty_m))
+            step_unc_kmh = round((pos_unc / dt) * 3.6, 2)
+            is_real_step = bool(p1.is_real_detection and p2.is_real_detection)
 
             raw_speeds_ms.append(speed_m_s)
             raw_speeds_kmh.append(speed_km_h)
@@ -108,6 +111,7 @@ class FramewiseSpeedCalculator:
                 "frame_start": p1.frame_index,
                 "frame_end": p2.frame_index,
                 "timestamp_mid_sec": round((p1.timestamp_sec + p2.timestamp_sec) / 2.0, 5),
+                "position_xyz_m": [round(float(v), 3) for v in p2.position_xyz],
                 "speed_raw_kmh": round(speed_km_h, 2),
                 "speed_m_s": round(speed_m_s, 2),
                 "vx_m_s": round(float(diff[0] / dt), 3),
@@ -115,6 +119,10 @@ class FramewiseSpeedCalculator:
                 "vz_m_s": round(float(diff[2] / dt), 3),
                 "distance_m": round(dist, 3),
                 "dt_sec": round(dt, 5),
+                "uncertainty_kmh": step_unc_kmh,
+                "observation_source": p2.source,
+                "is_real_observation": is_real_step,
+                "is_valid": bool(is_real_step and dt > 1e-6),
                 "acceleration_m_s2": 0.0,
             })
 

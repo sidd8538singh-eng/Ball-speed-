@@ -5,19 +5,20 @@
 models:
   ball:
     path: "models/ball.pt"
+    architecture: "YOLO11m"
     required: true
     confidence_threshold: 0.15      # Keep low-confidence candidates for temporal filtering
-    nms_iou_threshold: 0.40
-    input_size: [640, 640]
-    classes: [0]                    # Target class IDs (sports ball / cricket ball)
+    nms_iou_threshold: 0.35
+    input_size: [1280, 1280]
+    classes: [0]                    # Target class IDs (cricket ball = 0)
     class_names: ["ball"]
 
   bowler:
     path: "models/bowler.pt"
-    required: true
+    required: false                 # Bowler detection is optional and never blocks ball speed measurement
     confidence_threshold: 0.35
     nms_iou_threshold: 0.45
-    input_size: [640, 640]
+    input_size: [1280, 1280]
     classes: [0]                    # Target class IDs (person / bowler)
     class_names: ["bowler"]
 
@@ -26,31 +27,33 @@ models:
     required: true
     confidence_threshold: 0.30
     nms_iou_threshold: 0.45
-    input_size: [640, 640]
+    input_size: [1280, 1280]
     classes: [0]                    # Stumps class
     class_names: ["stumps"]
 
   pitch:
     path: "models/pitch.pt"
-    required: false                 # Pitch detection is optional because 4 corners are manually calibrated
+    required: false                 # Pitch detection is optional
     confidence_threshold: 0.30
     nms_iou_threshold: 0.50
-    input_size: [640, 640]
+    input_size: [1280, 1280]
     classes: [0]
     class_names: ["pitch"]
 
 inference:
-  device: "auto"                    # "auto", "cpu", "cuda:0"
-  half_precision: false             # FP16 if supported
+  imgsz: 1280                       # Mandatory YOLO11m production inference size
+  device: "auto"                    # "auto" selects CUDA when available, otherwise CPU
+  half_precision: true              # Automatically enabled ONLY when CUDA FP16 is supported
   batch_size: 1
-  
-  # Tiled inference for high-res frames to catch tiny ball
+
+  # Tiled inference (1280x1280 per tile; full-frame 1280 is initial production baseline)
   tiled_inference:
-    enabled: true
-    tile_width: 640
-    tile_height: 640
+    enabled: false                  # Full-frame 1280 is baseline; enable only if benchmarked better
+    tile_width: 1280
+    tile_height: 1280
     overlap_ratio_x: 0.20
     overlap_ratio_y: 0.20
-    upscale_factor: 1.0             # Optional image upscaling factor (e.g. 1.5 or 2.0 for distant tiny ball detection)
+    upscale_factor: 1.0             # Optional image upscaling factor for distant tiny balls
     tile_min_conf: 0.12             # Low confidence floor to preserve motion-blurred ball candidates
     merge_iou_threshold: 0.35
+    merge_method: "wbf"             # "wbf" (weighted box fusion) or "nms"

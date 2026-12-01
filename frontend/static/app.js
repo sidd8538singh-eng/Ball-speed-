@@ -1014,7 +1014,7 @@
     if (el.cameraSetupVal) {
       const setup = result.camera_setup_validation || {};
       if (setup.is_valid) {
-        el.cameraSetupVal.textContent = `Valid (${setup.setback_m ?? '--'}m behind)`;
+        el.cameraSetupVal.textContent = 'Valid';
       } else {
         el.cameraSetupVal.textContent = 'INVALID_CAMERA_SETUP';
       }

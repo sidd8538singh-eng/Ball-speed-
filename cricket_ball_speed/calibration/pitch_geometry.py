@@ -135,13 +135,23 @@ class PitchGeometryEngine:
                     notes=["No pitch detected above confidence threshold."]
                 )
 
-            box = results[0].boxes[0]
+            res0 = results[0]
+            box = res0.boxes[0]
             c = float(box.conf[0].item())
             xyxy = box.xyxy[0].cpu().numpy().tolist()
             x1, y1, x2, y2 = xyxy
 
-            # Estimate pitch corners from detection
-            corners = self._estimate_corners(xyxy, frame_bgr.shape, drs_line)
+            poly_pts = None
+            if getattr(res0, "masks", None) is not None and res0.masks is not None and len(res0.masks.xy) > 0:
+                poly_arr = res0.masks.xy[0]
+                if len(poly_arr) >= 4:
+                    poly_pts = poly_arr
+
+            # Estimate pitch corners from segmentation mask (preferred) or detection bbox
+            if poly_pts is not None:
+                corners = self._estimate_corners_from_mask(poly_pts, xyxy, frame_bgr.shape, drs_line)
+            else:
+                corners = self._estimate_corners(xyxy, frame_bgr.shape, drs_line)
 
             # Cross-check alignment with DRS line
             align_angle = 0.0
@@ -234,5 +244,49 @@ class PitchGeometryEngine:
             pitch_right_far=c_prf,
             confidence=0.80,
             source="model_bbox_perspective",
+            is_valid=True
+        )
+
+    def _estimate_corners_from_mask(
+        self,
+        polygon_xy: np.ndarray,
+        bbox: List[float],
+        img_shape: Tuple[int, ...],
+        drs_line: Optional[DRSLine] = None
+    ) -> PitchCorners:
+        """
+        Extracts trapezoidal pitch corners directly from YOLO segmentation mask contours
+        at near and far longitudinal bands, falling back to bbox perspective if degenerate.
+        """
+        pts = np.asarray(polygon_xy, dtype=np.float64)
+        if len(pts) < 4:
+            return self._estimate_corners(bbox, img_shape, drs_line)
+
+        y_min = float(np.min(pts[:, 1]))
+        y_max = float(np.max(pts[:, 1]))
+        y_span = y_max - y_min
+        if y_span < 20.0:
+            return self._estimate_corners(bbox, img_shape, drs_line)
+
+        far_band = pts[pts[:, 1] <= (y_min + 0.15 * y_span)]
+        near_band = pts[pts[:, 1] >= (y_max - 0.15 * y_span)]
+        if len(far_band) < 2 or len(near_band) < 2:
+            return self._estimate_corners(bbox, img_shape, drs_line)
+
+        c_plf = (float(np.min(far_band[:, 0])), y_min)
+        c_prf = (float(np.max(far_band[:, 0])), y_min)
+        c_pln = (float(np.min(near_band[:, 0])), y_max)
+        c_prn = (float(np.max(near_band[:, 0])), y_max)
+
+        if (c_prn[0] - c_pln[0]) <= (c_prf[0] - c_plf[0]):
+            return self._estimate_corners(bbox, img_shape, drs_line)
+
+        return PitchCorners(
+            pitch_left_near=c_pln,
+            pitch_right_near=c_prn,
+            pitch_left_far=c_plf,
+            pitch_right_far=c_prf,
+            confidence=0.90,
+            source="model_mask",
             is_valid=True
         )

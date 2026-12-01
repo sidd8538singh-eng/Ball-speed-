@@ -7,6 +7,7 @@ Uses automatic two-stump DRS calibration and frame-by-frame YOLO ball analysis.
 import argparse
 import os
 import sys
+import time
 import logging
 from typing import Optional, Dict, Any, Tuple, List
 import yaml
@@ -33,17 +34,19 @@ from calibration.reprojection import ReprojectionReport
 from calibration.calibration_manager import CalibrationManager, CalibrationResult
 from calibration.drs_line import DRSLine, DRSLineValidator
 from detection.ball_detector import BallDetector
+from detection.inference_config import load_inference_config, PRODUCTION_INFERENCE_SIZE
 from detection.stumps_detector import StumpsDetector
+from detection.pitch_detector import PitchDetector
 from detection.detection_manager import DetectionManager
 from detection.model_validator import ModelValidator
 from ball_processing.bbox_refinement import BoundingBoxRefiner
 from ball_processing.observation_quality import ObservationQualityAssessor
 from ball_processing.outlier_rejection import OutlierRejector
-from filtering.prediction_manager import PredictionManager
-from release.release_detector import ReleaseEvent
+from tracking.tracking_manager import TrackingManager
+from release.release_detector import ReleaseEvent, ReleaseDetector
 from reconstruction.trajectory_fitting import TrajectoryFitter, TrajectoryFitResult
 from speed.release_speed import ReleaseSpeedResult
-from speed.c1_c2_speed import C1C2SpeedResult
+from speed.c1_c2_speed import C1C2SpeedResult, C1C2SpeedCalculator
 from speed.framewise_speed import FramewiseSpeedReport
 from speed.speed_orchestrator import BowlingSpeedEngine
 from validation.quality_control import QualityControlPipeline, QualityControlResult
@@ -124,6 +127,12 @@ class CricketSpeedPipeline:
             max_reprojection_error_px=self.cam_config.get("calibration_constraints", {}).get("max_mean_reprojection_error_px", 6.0),
             device=self.model_config.get("inference", {}).get("device", "auto")
         )
+        cam_mount = self.cam_config.get("camera_mounting", {})
+        self.calib_manager.validator.min_height = float(cam_mount.get("camera_height_min_m", 0.30))
+        self.calib_manager.validator.max_height = float(cam_mount.get("camera_height_max_m", 5.00))
+        self._require_behind_near_wicket = bool(cam_mount.get("require_behind_near_wicket", True))
+        self.calib_manager.validator.min_dist = 0.0
+        self.calib_manager.validator.max_dist = None
 
     @staticmethod
     def speed_overlay_anchor_frame(
@@ -173,7 +182,7 @@ class CricketSpeedPipeline:
             reprojection_report=reproj_report,
             drs_line=drs_line,
             image_points=image_points,
-            require_setback_within_6m=True,
+            require_behind_near_wicket=bool(getattr(self, "_require_behind_near_wicket", True)),
         )
         return is_ok, err_msg, details, drs_line
 
@@ -271,6 +280,8 @@ class CricketSpeedPipeline:
         setup_details: Dict[str, Any] = {}
         near_wicket_detected: bool = False
         far_wicket_detected: bool = False
+        pitch_status: str = "UNAVAILABLE"
+        bowler_status: str = "UNAVAILABLE"
 
         # Priority A: User-supplied / caller-supplied calibration
         if custom_calibration_data:
@@ -292,6 +303,11 @@ class CricketSpeedPipeline:
                 if custom_calibration_data.get("drs_line"):
                     drs_line = DRSLine.from_dict(custom_calibration_data["drs_line"])
                 img_pts = custom_calibration_data.get("image_points")
+                if custom_calibration_data.get("pitch_status") in ("VALID", "INVALID", "UNAVAILABLE"):
+                    pitch_status = custom_calibration_data["pitch_status"]
+                elif custom_calibration_data.get("pitch_corners"):
+                    pc_dict = custom_calibration_data["pitch_corners"]
+                    pitch_status = "VALID" if (isinstance(pc_dict, dict) and pc_dict.get("is_valid", True)) else "INVALID"
                 camera_setup_valid, setup_rejection_reason, setup_details, drs_line = self._validate_loaded_calibration(
                     camera_model, reproj_report, drs_line, img_pts
                 )
@@ -320,6 +336,11 @@ class CricketSpeedPipeline:
                 reproj_report = ReprojectionReport.from_dict(reproj_dict) if reproj_dict else None
                 if calib_data.get("drs_line"):
                     drs_line = DRSLine.from_dict(calib_data["drs_line"])
+                if calib_data.get("pitch_status") in ("VALID", "INVALID", "UNAVAILABLE"):
+                    pitch_status = calib_data["pitch_status"]
+                elif calib_data.get("pitch_corners"):
+                    pc_dict = calib_data["pitch_corners"]
+                    pitch_status = "VALID" if (isinstance(pc_dict, dict) and pc_dict.get("is_valid", True)) else "INVALID"
                 img_pts = calib_data.get("image_points")
                 camera_setup_valid, setup_rejection_reason, setup_details, drs_line = self._validate_loaded_calibration(
                     camera_model, reproj_report, drs_line, img_pts
@@ -361,6 +382,8 @@ class CricketSpeedPipeline:
                         video_hash=metadata.file_hash
                     )
                     last_calib_res = res
+                    if getattr(res, "pitch_status", None) in ("VALID", "INVALID", "UNAVAILABLE"):
+                        pitch_status = res.pitch_status
                     if res.success and res.camera_model is not None:
                         camera_model = res.camera_model
                         reproj_report = res.reprojection_report
@@ -369,10 +392,11 @@ class CricketSpeedPipeline:
                             camera_model, reproj_report, drs_line, res.image_points
                         )
                         if camera_setup_valid:
+                            c_pos = camera_model.optical_centre
                             self.logger.info(
                                 f"Two-stump DRS calibration succeeded on frame {f_idx}! "
                                 f"Mean reproj error: {res.reprojection_report.mean_error_px:.2f}px, "
-                                f"Setback: {camera_model.camera_distance_behind_near_stumps_m:.2f}m"
+                                f"CamPos: ({c_pos[0]:.2f}, {c_pos[1]:.2f}, {c_pos[2]:.2f})m"
                             )
                             break
                         else:
@@ -389,17 +413,52 @@ class CricketSpeedPipeline:
                     setup_rejection_reason = last_calib_res.message
                 elif setup_rejection_reason is None:
                     setup_rejection_reason = "INVALID_CAMERA_SETUP: Unable to validate two-stump DRS calibration."
+                if not setup_details and last_calib_res is not None:
+                    setup_details = {
+                        "is_valid": False,
+                        "stumps_calibration_status": getattr(last_calib_res, "stumps_calibration_status", "INVALID"),
+                        "drs_line_calibration_status": getattr(last_calib_res, "drs_line_calibration_status", "INVALID"),
+                        "combined_calibration_status": "INVALID",
+                        "stumps_calibration_report": (
+                            last_calib_res.stumps_calibration_report.to_dict()
+                            if last_calib_res.stumps_calibration_report
+                            else None
+                        ),
+                        "drs_line_calibration_report": (
+                            last_calib_res.drs_line_calibration_report.to_dict()
+                            if last_calib_res.drs_line_calibration_report
+                            else None
+                        ),
+                    }
                 self.logger.warning(f"Two-stump DRS calibration failed: {setup_rejection_reason}")
 
         calibration_status_str = (
             "VALID" if camera_setup_valid
             else ("STUMP_DETECTION_FAILED" if (not near_wicket_detected or not far_wicket_detected) else "INVALID_CAMERA_SETUP")
         )
+        stumps_calibration_status = setup_details.get(
+            "stumps_calibration_status", "VALID" if camera_setup_valid else "INVALID"
+        )
+        drs_line_calibration_status = setup_details.get(
+            "drs_line_calibration_status", "VALID" if camera_setup_valid else "INVALID"
+        )
+        combined_calibration_status = setup_details.get(
+            "combined_calibration_status",
+            "VALID" if (camera_setup_valid and stumps_calibration_status == "VALID" and drs_line_calibration_status == "VALID") else "INVALID",
+        )
+        stumps_calibration_report = setup_details.get("stumps_calibration_report")
+        drs_line_calibration_report = setup_details.get("drs_line_calibration_report")
 
         if calibrate_only:
+            loader.close()
             return {
                 "status": "CALIBRATION_COMPLETED" if camera_setup_valid else "NOT_MEASURED",
                 "calibration_status": calibration_status_str,
+                "stumps_calibration_status": stumps_calibration_status,
+                "drs_line_calibration_status": drs_line_calibration_status,
+                "combined_calibration_status": combined_calibration_status,
+                "stumps_calibration_report": stumps_calibration_report,
+                "drs_line_calibration_report": drs_line_calibration_report,
                 "calibration_path": locked_calib_path if camera_setup_valid else None,
                 "rejection_reason": setup_rejection_reason,
                 "near_wicket_detected": near_wicket_detected,
@@ -423,6 +482,7 @@ class CricketSpeedPipeline:
 
         ball_path = resolve_model_path(models_cfg.get("ball", {}).get("path", "models/ball.pt"))
         stumps_path = resolve_model_path(models_cfg.get("stumps", {}).get("path", "models/stumps.pt"))
+        pitch_path = resolve_model_path(models_cfg.get("pitch", {}).get("path", "models/pitch.pt"))
 
         val_rep = ModelValidator.validate_models({
             "ball": ball_path,
@@ -438,20 +498,29 @@ class CricketSpeedPipeline:
         if ball_detector is not None:
             ball_det = ball_detector
         else:
+            inf_resolved = load_inference_config(self.model_config)
             ball_det = BallDetector(
                 model_path=ball_path,
                 confidence_threshold=models_cfg.get("ball", {}).get("confidence_threshold", 0.15),
-                min_candidate_confidence=tiled_cfg.get("tile_min_conf", 0.12),
-                nms_iou_threshold=models_cfg.get("ball", {}).get("nms_iou_threshold", 0.40),
-                use_tiling=tiled_cfg.get("enabled", True),
-                tile_size=(tiled_cfg.get("tile_width", 640), tiled_cfg.get("tile_height", 640)),
-                tile_overlap=tiled_cfg.get("overlap_ratio_x", 0.20),
+                min_candidate_confidence=inf_resolved.tile_min_conf,
+                nms_iou_threshold=models_cfg.get("ball", {}).get("nms_iou_threshold", 0.35),
+                input_size=inf_resolved.input_size,
+                use_tiling=inf_resolved.tiled_enabled,
+                tile_size=(inf_resolved.tile_width, inf_resolved.tile_height),
+                tile_overlap=inf_resolved.overlap_ratio_x,
                 upscale_tiles=tiled_cfg.get("upscale_factor", 1.0) > 1.001,
                 upscale_factor=tiled_cfg.get("upscale_factor", 1.0),
-                device=inf_cfg.get("device", "auto"),
-                target_classes=models_cfg.get("ball", {}).get("classes", [0]),
+                device=inf_resolved.device,
+                half_precision=inf_resolved.use_fp16_if_supported,
+                target_classes=list(inf_resolved.ball_classes),
                 class_names=models_cfg.get("ball", {}).get("class_names", ["ball"]),
+                merge_method=inf_resolved.merge_method,
             )
+        if drs_line is not None and drs_line.is_valid and metadata.width > 0:
+            x_lo = min(drs_line.near_point[0], drs_line.far_point[0]) / metadata.width - 0.25
+            x_hi = max(drs_line.near_point[0], drs_line.far_point[0]) / metadata.width + 0.25
+            ball_det.set_corridor_bounds(x_lo, x_hi)
+
         stumps_det = StumpsDetector(
             model_path=stumps_path,
             confidence_threshold=models_cfg.get("stumps", {}).get("confidence_threshold", 0.30),
@@ -459,11 +528,19 @@ class CricketSpeedPipeline:
             target_classes=models_cfg.get("stumps", {}).get("classes", [0]),
             class_names=models_cfg.get("stumps", {}).get("class_names", ["stumps"]),
         )
+        pitch_det = PitchDetector(
+            model_path=pitch_path,
+            confidence_threshold=models_cfg.get("pitch", {}).get("confidence_threshold", 0.30),
+            device=inf_cfg.get("device", "auto"),
+        ) if os.path.isfile(pitch_path) else None
+
         det_mgr = DetectionManager(
             ball_detector=ball_det,
             bowler_detector=None,
             stumps_detector=stumps_det,
-            stumps_interval=30,
+            pitch_detector=pitch_det,
+            stumps_interval=video_cfg.get("stumps_monitor_interval", 5),
+            pitch_interval=10,
         )
 
         refiner = BoundingBoxRefiner()
@@ -475,10 +552,15 @@ class CricketSpeedPipeline:
             max_interframe_displacement_px=140.0 * res_scale,
             nominal_dt_sec=1.0 / fps_norm
         )
-        pred_mgr = PredictionManager(
+        track_mgr = TrackingManager(
             max_consecutive_predictions=self.settings.get("tracking", {}).get("max_consecutive_predictions", 3),
-            max_pixel_distance=110.0 * res_scale * (60.0 / fps_norm)
+            max_reacquire_frames=self.settings.get("tracking", {}).get("max_reacquire_frames", 6),
+            max_pixel_distance=110.0 * res_scale * (60.0 / fps_norm),
+            max_stump_drift_px=12.0 * res_scale,
         )
+        if drs_line is not None:
+            track_mgr.stumps_tracker.set_reference_landmarks(drs_line.near_point, drs_line.far_point)
+        pred_mgr = track_mgr.ball_tracker.pred_mgr
 
         # 4. Sequential Frame-by-Frame Detection and Tracking Pass (Every Frame, Zero Skipping)
         self.logger.info(
@@ -495,51 +577,100 @@ class CricketSpeedPipeline:
             "skipped_frames": 0,
         }
 
+        t_pass_start = time.perf_counter()
+        inference_times_ms: List[float] = []
         tot_f = max(1, metadata.total_frames)
-        for frame_idx, ts, frame_bgr in loader.iter_frames(start_frame=0, end_frame=None, step=1):
-            processing_stats["decoded_frames"] += 1
-            if progress_callback and (frame_idx % 4 == 0 or frame_idx >= tot_f - 1):
-                p_pct = 25.0 + 48.0 * (frame_idx / tot_f)
-                progress_callback(p_pct, f"Analyzing frame {frame_idx + 1}/{tot_f}")
+        try:
+            for frame_idx, ts, frame_bgr in loader.iter_frames(start_frame=0, end_frame=None, step=1):
+                processing_stats["decoded_frames"] += 1
+                if progress_callback and (frame_idx % 4 == 0 or frame_idx >= tot_f - 1):
+                    p_pct = 25.0 + 48.0 * (frame_idx / tot_f)
+                    progress_callback(p_pct, f"Analyzing frame {frame_idx + 1}/{tot_f}")
 
-            try:
-                det_res = det_mgr.process_frame(frame_bgr, frame_idx, ts)
-                processing_stats["detection_frames"] += 1
-                raw_cands = det_res["ball_candidates"]
-                if raw_cands:
-                    processing_stats["frames_with_ball_detections"] += 1
-                else:
-                    processing_stats["frames_without_ball_detections"] += 1
+                try:
+                    last_acc = track_mgr.ball_tracker.last_accepted_observation
+                    if last_acc is not None:
+                        rx, ry = int(round(last_acc.center[0])), int(round(last_acc.center[1]))
+                        ball_det.set_focus_roi((rx - 160, ry - 160, rx + 160, ry + 160))
+                    else:
+                        ball_det.set_focus_roi(None)
 
-                # Assess quality and refine candidates
-                refined_cands = []
-                for c in raw_cands:
-                    quality_assessor.assess(c, metadata.width, metadata.height)
-                    refined = refiner.refine(frame_bgr, c)
-                    refined_cands.append(refined)
+                    t_inf_start = time.perf_counter()
+                    det_res = det_mgr.process_frame(frame_bgr, frame_idx, ts)
+                    inference_times_ms.append((time.perf_counter() - t_inf_start) * 1000.0)
+                    processing_stats["detection_frames"] += 1
+                    raw_cands = det_res["ball_candidates"]
+                    if raw_cands:
+                        processing_stats["frames_with_ball_detections"] += 1
+                    else:
+                        processing_stats["frames_without_ball_detections"] += 1
 
-                # Filter candidates through outlier rejector with actual dt
-                last_accepted = pred_mgr.last_accepted_observation
-                last_ts = last_accepted.timestamp_sec if last_accepted is not None else (ts - 1.0 / fps_norm)
-                dt_step = max(1e-4, ts - last_ts)
-                accepted_cands = outlier_rejector.filter_candidates(refined_cands, last_accepted, dt_sec=dt_step)
+                    # Assess quality, refine candidates, and record temporal consistency (without mutating raw detections)
+                    prev_acc = track_mgr.ball_tracker.last_accepted_observation
+                    refined_cands = []
+                    for c in raw_cands:
+                        quality_assessor.assess(c, metadata.width, metadata.height)
+                        refined = refiner.refine(frame_bgr, c)
+                        refiner.check_temporal_consistency(refined, prev_acc, max_jump_px=160.0 * res_scale)
+                        refined_cands.append(refined)
 
-                # Step Kalman track (predictions are strictly marked is_real_detection=False)
-                pred_mgr.step(frame_idx, ts, accepted_cands)
-                processing_stats["analyzed_frames"] += 1
-            except Exception as exc:
-                self.logger.warning(f"Frame {frame_idx} processing error: {exc}")
-                processing_stats["processing_failures"] += 1
+                    # Filter candidates through outlier rejector with actual dt
+                    last_accepted = track_mgr.ball_tracker.last_accepted_observation
+                    last_ts = last_accepted.timestamp_sec if last_accepted is not None else (ts - 1.0 / fps_norm)
+                    dt_step = max(1e-4, ts - last_ts)
+                    accepted_cands = outlier_rejector.filter_candidates(refined_cands, last_accepted, dt_sec=dt_step)
+                    rejected_outliers = [c for c in refined_cands if c not in accepted_cands]
+
+                    # Step unified tracking (ball, stumps, pitch; predicted positions never marked real)
+                    track_mgr.step_frame(
+                        frame_idx=frame_idx,
+                        timestamp_sec=ts,
+                        raw_balls=raw_cands,
+                        refined_balls=refined_cands,
+                        accepted_balls=accepted_cands,
+                        rejected_outliers=rejected_outliers,
+                        stumps_cands=det_res.get("stumps") or None,
+                        pitch_cand=det_res.get("pitch"),
+                    )
+                    processing_stats["analyzed_frames"] += 1
+                except Exception as exc:
+                    self.logger.warning(f"Frame {frame_idx} processing error: {exc}")
+                    processing_stats["processing_failures"] += 1
+        finally:
+            stability_rep = loader.get_stability_report()
+            loader.close()
+
+        total_pass_sec = max(1e-4, time.perf_counter() - t_pass_start)
+        performance_metrics: Dict[str, Any] = {
+            "total_video_processing_sec": round(total_pass_sec, 3),
+            "avg_inference_ms": round(float(np.mean(inference_times_ms)), 2) if inference_times_ms else 0.0,
+            "avg_frame_time_ms": round((total_pass_sec * 1000.0) / max(1, processing_stats["analyzed_frames"]), 2),
+            "frames_per_second_processed": round(processing_stats["analyzed_frames"] / total_pass_sec, 2),
+            "detection_rate": round(processing_stats["frames_with_ball_detections"] / max(1, processing_stats["analyzed_frames"]), 4),
+            "reacquired_tracks_count": track_mgr.ball_tracker.reacquired_count,
+            "gpu_peak_memory_mb": (
+                round(torch.cuda.max_memory_allocated() / (1024.0 * 1024.0), 2)
+                if torch.cuda.is_available()
+                else 0.0
+            ),
+            "inference_config": {
+                "architecture": "YOLO11m",
+                "imgsz": getattr(ball_det, "imgsz", PRODUCTION_INFERENCE_SIZE),
+                "use_tiling": bool(getattr(ball_det, "use_tiling", False)),
+                "tile_size": [getattr(ball_det, "tile_w", PRODUCTION_INFERENCE_SIZE), getattr(ball_det, "tile_h", PRODUCTION_INFERENCE_SIZE)],
+                "tile_overlap": float(getattr(ball_det, "tile_overlap", 0.20)),
+                "fp16_active": bool(getattr(ball_det, "use_fp16", False)),
+                "merge_method": getattr(ball_det, "merge_method", "wbf"),
+            },
+        }
 
         if metadata.total_frames > processing_stats["decoded_frames"]:
             processing_stats["processing_failures"] += (metadata.total_frames - processing_stats["decoded_frames"])
         elif processing_stats["decoded_frames"] > processing_stats["total_frames"]:
             processing_stats["total_frames"] = processing_stats["decoded_frames"]
 
-        # Check camera stability
-        stability_rep = loader.get_stability_report()
+        # Check camera stability (report captured before loader.close() in finally block)
         is_camera_stable = stability_rep.get("is_stable", True)
-        loader.close()
         if not is_camera_stable:
             self.logger.warning(f"Camera instability flagged! Max drift: {stability_rep.get('max_drift_px')}px")
 
@@ -550,23 +681,9 @@ class CricketSpeedPipeline:
         real_obs = [pt.observation for pt in real_tracked if pt.observation is not None]
 
         min_ball_dets = self.val_config.get("quality_control", {}).get("min_valid_ball_detections", 5)
-        release_event: Optional[ReleaseEvent] = None
-        if len(real_obs) >= min_ball_dets:
-            first_pt = real_tracked[0]
-            mean_obs_conf = float(np.mean([pt.confidence for pt in real_tracked]))
-            release_event = ReleaseEvent(
-                frame_index=first_pt.frame_index,
-                timestamp_sec=first_pt.timestamp_sec,
-                c1_pixel=(first_pt.u, first_pt.v),
-                confidence=mean_obs_conf,
-                hand_position_pixel=(first_pt.u, first_pt.v),
-                observation_mode="BALL_TRAJECTORY_START",
-                timing_uncertainty_sec=round(0.5 / fps_norm, 5),
-                timing_uncertainty_frames=0.5,
-                supporting_detections_count=len(real_obs),
-                is_valid=True,
-                status="MEASURED",
-            )
+        release_estimator = ReleaseDetector(min_supporting_frames=min_ball_dets, min_release_confidence=0.45)
+        release_cand = release_estimator.detect_release_from_observations(real_tracked, fps=fps_norm)
+        release_event: Optional[ReleaseEvent] = release_cand if release_cand.is_valid else None
 
         # 6. 3D Trajectory Fitting & Speed Calculation (ONLY when Two-Stump DRS Calibration is Valid)
         trajectory_result: Optional[TrajectoryFitResult] = None
@@ -579,25 +696,36 @@ class CricketSpeedPipeline:
 
         is_timestamp_valid = bool(metadata.fps > 0.0 and np.isfinite(metadata.fps) and loader.ts_manager.is_valid)
 
-        if camera_setup_valid and camera_model is not None and release_event is not None and is_timestamp_valid:
+        if camera_setup_valid and camera_model is not None and is_timestamp_valid and len(real_obs) >= min_ball_dets:
             fitter = TrajectoryFitter(camera_model)
+            t0_ref = release_event.timestamp_sec if release_event is not None else float(real_obs[0].timestamp_sec)
             try:
-                trajectory_result = fitter.fit_trajectory(real_obs, t0_release=release_event.timestamp_sec)
-                speed_engine = BowlingSpeedEngine()
-                speed_output = speed_engine.compute(
-                    trajectory_fit=trajectory_result,
-                    fitted_3d_points=trajectory_result.fitted_3d_points,
-                    release_event=release_event
-                )
-                release_speed = speed_output.release_speed_result
-                c1_c2_result = speed_output.c1_c2_result
-                framewise_report = speed_output.framewise_report
-                for log_line in speed_output.master_logs:
-                    self.logger.info(log_line)
+                trajectory_result = fitter.fit_trajectory(real_obs, t0_release=t0_ref)
+                if release_event is not None:
+                    speed_engine = BowlingSpeedEngine()
+                    speed_output = speed_engine.compute(
+                        trajectory_fit=trajectory_result,
+                        fitted_3d_points=trajectory_result.fitted_3d_points,
+                        release_event=release_event
+                    )
+                    release_speed = speed_output.release_speed_result
+                    c1_c2_result = speed_output.c1_c2_result
+                    framewise_report = speed_output.framewise_report
+                    for log_line in speed_output.master_logs:
+                        self.logger.info(log_line)
+                elif trajectory_result is not None and trajectory_result.is_valid and trajectory_result.fitted_3d_points:
+                    # Release could not be identified reliably; compute C1-C2 independently from observed points.
+                    real_3d = [pt for pt in trajectory_result.fitted_3d_points if getattr(pt, "is_real_detection", False)]
+                    if len(real_3d) >= 2:
+                        c1_c2_result = C1C2SpeedCalculator().compute_c1_c2(
+                            c1_pos_3d=real_3d[0].position_xyz,
+                            t1_sec=float(real_3d[0].timestamp_sec),
+                            fitted_points=trajectory_result.fitted_3d_points,
+                        )
             except Exception as e:
                 self.logger.warning(f"Trajectory fitting / speed calculation failed: {e}")
 
-        # 7. Quality Control Audit (Strict NOT_MEASURED enforcement)
+        # 7. Quality Control Audit (Strict NOT_MEASURED enforcement, independent C1-C2 check)
         self.logger.info("Running rigorous Quality Control audit...")
         qc_pipeline = QualityControlPipeline(
             min_ball_detections=min_ball_dets,
@@ -628,26 +756,106 @@ class CricketSpeedPipeline:
             mean_observation_quality=mean_obs_quality,
             camera_setup_valid=camera_setup_valid,
             setup_rejection_reason=setup_rejection_reason,
+            stumps_drift_detected=track_mgr.stumps_tracker.drift_detected,
         )
 
-        # Enforce strict NOT_MEASURED: never leak unvalidated speeds
+        # Ensure C1-C2 result exists for independent evaluation if trajectory fit succeeded
+        # even when release was rejected or unavailable.
+        if (
+            not qc_result.is_measured
+            and c1_c2_result is None
+            and trajectory_result is not None
+            and trajectory_result.is_valid
+            and trajectory_result.fitted_3d_points
+        ):
+            real_3d = [pt for pt in trajectory_result.fitted_3d_points if getattr(pt, "is_real_detection", False)]
+            if len(real_3d) >= 2:
+                c1_c2_result = C1C2SpeedCalculator().compute_c1_c2(
+                    c1_pos_3d=real_3d[0].position_xyz,
+                    t1_sec=float(real_3d[0].timestamp_sec),
+                    fitted_points=trajectory_result.fitted_3d_points,
+                )
+
+        c1_c2_measured, c1_c2_rejection_reason = qc_pipeline.audit_c1_c2(
+            video_fps=metadata.fps,
+            is_camera_stable=is_camera_stable,
+            reprojection_report=reproj_report,
+            num_ball_detections=len(real_obs),
+            trajectory_result=trajectory_result,
+            c1_c2_result=c1_c2_result,
+            camera_model=camera_model,
+            is_timestamp_valid=is_timestamp_valid,
+            max_consecutive_missing_frames=max_missing_gap,
+            mean_observation_quality=mean_obs_quality,
+            camera_setup_valid=camera_setup_valid,
+            setup_rejection_reason=setup_rejection_reason,
+            stumps_drift_detected=track_mgr.stumps_tracker.drift_detected,
+        )
+
+        # Enforce strict NOT_MEASURED independently per speed metric
         if not qc_result.is_measured:
             release_speed = None
-            c1_c2_result = None
             framewise_report = None
             self.logger.info(
-                f"DELIVERY NOT_MEASURED: {qc_result.rejection_reason} (QC Score = {qc_result.quality_score:.0f}/100)"
+                f"RELEASE SPEED NOT_MEASURED: {qc_result.rejection_reason} (QC Score = {qc_result.quality_score:.0f}/100)"
             )
         else:
             self.logger.info(
                 f"MEASUREMENT SUCCESSFUL: Release Speed = {release_speed.speed_km_h:.1f} km/h "
                 f"(+- {release_speed.uncertainty_km_h:.1f} km/h), QC Score = {qc_result.quality_score:.0f}/100"
             )
-            if c1_c2_result is not None and c1_c2_result.is_valid:
-                self.logger.info(
-                    f"C1-C2 Baseline Speed = {c1_c2_result.average_speed_km_h:.1f} km/h "
-                    f"over {c1_c2_result.distance_3d_m:.2f} m"
-                )
+
+        if not c1_c2_measured:
+            c1_c2_result = None
+        elif c1_c2_result is not None and c1_c2_result.is_valid:
+            self.logger.info(
+                f"C1-C2 Baseline Speed = {c1_c2_result.average_speed_km_h:.1f} km/h "
+                f"over {c1_c2_result.distance_3d_m:.2f} m"
+            )
+
+        release_speed_status = "MEASURED" if (qc_result.is_measured and release_speed is not None) else "NOT_MEASURED"
+        release_rejection_reason = None if release_speed_status == "MEASURED" else qc_result.rejection_reason
+        c1_c2_speed_status = "MEASURED" if (c1_c2_measured and c1_c2_result is not None and c1_c2_result.is_valid) else "NOT_MEASURED"
+        if c1_c2_speed_status == "MEASURED":
+            c1_c2_rejection_reason = None
+
+        ball_model_status = (
+            "AVAILABLE"
+            if (ball_detector is not None or getattr(ball_det, "_framework", "disabled") == "ultralytics" or len(det_mgr.raw_ball_observations) > 0)
+            else "UNAVAILABLE"
+        )
+        stumps_model_status = (
+            "AVAILABLE"
+            if (getattr(stumps_det, "_framework", "disabled") == "ultralytics" or (near_wicket_detected and far_wicket_detected) or camera_setup_valid)
+            else "UNAVAILABLE"
+        )
+
+        model_availability: Dict[str, Any] = {
+            "ball": {"status": ball_model_status, "required": True},
+            "stumps": {"status": stumps_model_status, "required": True},
+            "pitch": {"status": pitch_status, "required": False},
+            "bowler": {"status": bowler_status, "required": False},
+        }
+        calibration_validity: Dict[str, Any] = {
+            "status": calibration_status_str,
+            "is_valid": bool(camera_setup_valid),
+            "stumps_calibration_status": stumps_calibration_status,
+            "drs_line_calibration_status": drs_line_calibration_status,
+            "combined_calibration_status": combined_calibration_status,
+            "near_wicket_detected": near_wicket_detected,
+            "far_wicket_detected": far_wicket_detected,
+            "pitch_status": pitch_status,
+            "rejection_reason": setup_rejection_reason,
+        }
+        measurement_validity: Dict[str, Any] = {
+            "overall_status": qc_result.status,
+            "release_speed_status": release_speed_status,
+            "release_rejection_reason": release_rejection_reason,
+            "c1_c2_speed_status": c1_c2_speed_status,
+            "c1_c2_rejection_reason": c1_c2_rejection_reason,
+            "c1_c2_measured": bool(c1_c2_speed_status == "MEASURED"),
+            "quality_score": round(float(qc_result.quality_score), 1),
+        }
 
         # 8. Generate Outputs
         if progress_callback:
@@ -660,10 +868,24 @@ class CricketSpeedPipeline:
 
         calibration_extra = {
             "calibration_status": calibration_status_str,
+            "stumps_calibration_status": stumps_calibration_status,
+            "drs_line_calibration_status": drs_line_calibration_status,
+            "combined_calibration_status": combined_calibration_status,
+            "stumps_calibration_report": stumps_calibration_report,
+            "drs_line_calibration_report": drs_line_calibration_report,
+            "pitch_status": pitch_status,
+            "bowler_status": bowler_status,
             "near_wicket_detected": near_wicket_detected,
             "far_wicket_detected": far_wicket_detected,
             "drs_line": drs_line.to_dict() if drs_line else None,
             "camera_setup_validation": setup_details,
+        }
+
+        tracking_summary = {
+            "ball_reacquired_count": track_mgr.ball_tracker.reacquired_count,
+            "stumps_tracking": track_mgr.stumps_tracker.summary(),
+            "pitch_tracking": track_mgr.pitch_tracker.summary(),
+            "timestamp_summary": loader.ts_manager.summary(),
         }
 
         # JSON Report
@@ -680,6 +902,9 @@ class CricketSpeedPipeline:
             extra_info={
                 "radar_speed": radar_speed,
                 "processing_stats": processing_stats,
+                "model_availability": model_availability,
+                "calibration_validity": calibration_validity,
+                "measurement_validity": measurement_validity,
                 **calibration_extra,
             },
             framewise_report=framewise_report,
@@ -687,25 +912,30 @@ class CricketSpeedPipeline:
             reconstructed_3d_points=trajectory_result.fitted_3d_points if trajectory_result else None,
             processing_stats=processing_stats,
             calibration_meta=calibration_extra,
+            frame_audit_records=track_mgr.frame_records,
+            tracking_summary=tracking_summary,
+            performance_metrics=performance_metrics,
         )
 
-        # Excel Report
+        # Excel Report (Summary sheet + Frame-by-Frame sheet)
         excel_writer = ExcelReportWriter(excel_out_path)
         excel_writer.add_delivery_row({
             "filename": metadata.file_name,
             "radar_speed": radar_speed,
-            "calculated_speed": release_speed.speed_km_h if (qc_result.is_measured and release_speed) else None,
-            "c1_c2_speed": c1_c2_result.average_speed_km_h if (qc_result.is_measured and c1_c2_result and c1_c2_result.is_valid) else None,
+            "calculated_speed": release_speed.speed_km_h if (release_speed_status == "MEASURED" and release_speed) else None,
+            "c1_c2_speed": c1_c2_result.average_speed_km_h if (c1_c2_speed_status == "MEASURED" and c1_c2_result and c1_c2_result.is_valid) else None,
+            "c1_c2_speed_status": c1_c2_speed_status,
             "calibration_status": calibration_status_str,
             "reprojection_error_px": reproj_report.mean_error_px if reproj_report else None,
             "detected_frames": len(real_obs),
             "predicted_frames": len(pred_mgr.history) - len(pred_mgr.get_real_detected_points()),
             "release_confidence": release_event.confidence if release_event else None,
             "trajectory_rmse_px": trajectory_result.rmse_pixels if trajectory_result else None,
-            "speed_uncertainty_kmh": release_speed.uncertainty_km_h if (qc_result.is_measured and release_speed) else None,
+            "speed_uncertainty_kmh": release_speed.uncertainty_km_h if (release_speed_status == "MEASURED" and release_speed) else None,
             "final_status": qc_result.status,
             "rejection_reason": qc_result.rejection_reason,
         })
+        excel_writer.add_frame_rows(track_mgr.frame_records)
         excel_writer.save()
 
         speed_anchor_frame = (
@@ -740,7 +970,8 @@ class CricketSpeedPipeline:
                     trajectory_result=trajectory_result,
                     release_speed=release_speed,
                     qc_result=qc_result,
-                    fps=metadata.fps if metadata.fps > 0 else 30.0
+                    fps=metadata.fps if metadata.fps > 0 else 30.0,
+                    drs_line=drs_line,
                 )
 
         if progress_callback:
@@ -749,13 +980,20 @@ class CricketSpeedPipeline:
         return {
             "status": qc_result.status,
             "is_measured": qc_result.is_measured,
-            "release_speed_kmh": release_speed.speed_km_h if (qc_result.is_measured and release_speed) else None,
+            "release_speed_status": release_speed_status,
+            "c1_c2_speed_status": c1_c2_speed_status,
+            "pitch_status": pitch_status,
+            "bowler_status": bowler_status,
+            "model_availability": model_availability,
+            "calibration_validity": calibration_validity,
+            "measurement_validity": measurement_validity,
+            "release_speed_kmh": release_speed.speed_km_h if (release_speed_status == "MEASURED" and release_speed) else None,
             "c1_c2_speed_kmh": (
                 c1_c2_result.average_speed_km_h
-                if (qc_result.is_measured and c1_c2_result and c1_c2_result.is_valid)
+                if (c1_c2_speed_status == "MEASURED" and c1_c2_result and c1_c2_result.is_valid)
                 else None
             ),
-            "uncertainty_kmh": release_speed.uncertainty_km_h if (qc_result.is_measured and release_speed) else None,
+            "uncertainty_kmh": release_speed.uncertainty_km_h if (release_speed_status == "MEASURED" and release_speed) else None,
             "release_time_sec": (
                 (speed_anchor_frame / metadata.fps)
                 if (qc_result.is_measured and speed_anchor_frame is not None and metadata.fps > 0)
@@ -764,11 +1002,19 @@ class CricketSpeedPipeline:
             "qc_score": qc_result.quality_score,
             "rejection_reason": qc_result.rejection_reason,
             "calibration_status": calibration_status_str,
+            "stumps_calibration_status": stumps_calibration_status,
+            "drs_line_calibration_status": drs_line_calibration_status,
+            "combined_calibration_status": combined_calibration_status,
+            "stumps_calibration_report": stumps_calibration_report,
+            "drs_line_calibration_report": drs_line_calibration_report,
             "near_wicket_detected": near_wicket_detected,
             "far_wicket_detected": far_wicket_detected,
             "drs_line": drs_line.to_dict() if drs_line else None,
             "camera_setup_validation": setup_details,
             "processing_stats": processing_stats,
+            "tracking_summary": tracking_summary,
+            "performance_metrics": performance_metrics,
+            "frame_audit_records": track_mgr.frame_records,
             "json_report": json_out_path,
             "excel_report": excel_out_path,
             "final_video": final_vid_path if generate_videos else None,

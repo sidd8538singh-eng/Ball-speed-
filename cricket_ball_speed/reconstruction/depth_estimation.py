@@ -74,16 +74,40 @@ class RayDepthEstimator:
 
         return float(depth_m), variance_m2
 
+    def optical_depth_to_ray_distance(
+        self,
+        optical_depth_z_m: float,
+        ray: Ray3D,
+    ) -> Tuple[float, float]:
+        """
+        Converts camera optical-axis depth Z_cam to Euclidean distance lambda along the unit ray:
+            d_cam = R * d_world,  d_z = d_cam[2],  lambda = Z_cam / d_z.
+        Returns (ray_distance_m, d_z).
+        """
+        d_cam = (self.camera.R @ ray.direction.reshape((3, 1))).flatten()
+        d_z = float(d_cam[2])
+        if d_z <= 1e-4:
+            return float(optical_depth_z_m), 1.0
+        return float(optical_depth_z_m / d_z), d_z
+
+    def world_point_optical_depth(self, pos_3d: np.ndarray) -> float:
+        """Computes camera-frame optical-axis depth Z_cam = (R * (X_w - C))_z."""
+        rel = np.asarray(pos_3d, dtype=np.float64).reshape((3, 1)) - self.camera.optical_centre.reshape((3, 1))
+        cam_coords = (self.camera.R @ rel).flatten()
+        return float(cam_coords[2])
+
     def estimate_point_along_ray(
         self,
         ray: Ray3D,
         apparent_diameter_px: float
     ) -> Tuple[np.ndarray, float]:
         """
-        Projects along the camera ray to the estimated apparent size depth.
+        Projects along the unit camera ray to the ray distance lambda = Z_cam / d_z
+        corresponding to apparent-size optical-axis depth Z_cam.
         Returns:
-            (point_3d, depth_uncertainty_m)
+            (point_3d, ray_distance_uncertainty_m)
         """
-        depth_m, variance_m2 = self.estimate_depth_and_variance(apparent_diameter_px)
-        pt_3d = ray.point_at_distance(depth_m)
-        return pt_3d, float(np.sqrt(variance_m2))
+        depth_z_m, variance_m2 = self.estimate_depth_and_variance(apparent_diameter_px)
+        ray_lambda_m, d_z = self.optical_depth_to_ray_distance(depth_z_m, ray)
+        pt_3d = ray.point_at_distance(ray_lambda_m)
+        return pt_3d, float(np.sqrt(variance_m2) / max(1e-4, d_z))

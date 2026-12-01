@@ -59,7 +59,7 @@ class StumpsDetector:
         self,
         model_path: str = "models/stumps.pt",
         confidence_threshold: float = 0.30,
-        input_size: Tuple[int, int] = (640, 640),
+        input_size: Tuple[int, int] = (1280, 1280),
         target_classes: Optional[List[int]] = None,
         class_names: Optional[List[str]] = None,
         device: str = "auto",

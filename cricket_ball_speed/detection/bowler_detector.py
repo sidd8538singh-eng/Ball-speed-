@@ -64,7 +64,7 @@ class BowlerDetector:
         self,
         model_path: str = "models/bowler.pt",
         confidence_threshold: float = 0.35,
-        input_size: Tuple[int, int] = (640, 640),
+        input_size: Tuple[int, int] = (1280, 1280),
         target_classes: Optional[List[int]] = None,
         class_names: Optional[List[str]] = None,
         device: str = "auto",
@@ -173,8 +173,8 @@ class BowlerDetector:
         elif self._framework == "ultralytics" and self._model is not None:
             scale = 1.0
             inf_img = frame_bgr
-            if max(h, w) > 640:
-                scale = 640.0 / max(h, w)
+            if max(h, w) > 1280:
+                scale = 1280.0 / max(h, w)
                 inf_w = int(round(w * scale))
                 inf_h = int(round(h * scale))
                 inf_img = cv2.resize(frame_bgr, (inf_w, inf_h), interpolation=cv2.INTER_AREA)

@@ -1,6 +1,5 @@
 # PRO CORPORATE LEAGUE: Cricket Bowling Speed Analyzer
-## Production-Grade Cricket Ball Speed Measurement System (Zoota Style)
-
+## Production-Grade Cricket Ball Speed Measurement System 
 A production-oriented computer vision and camera calibration system for calculating 3D cricket bowling velocity and release speed in km/h from fixed broadcast camera footage or live camera feeds behind the bowler.
 
 ---

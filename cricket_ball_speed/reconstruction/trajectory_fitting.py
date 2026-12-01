@@ -43,6 +43,7 @@ from ball_processing.ball_observations import BallObservation
 from ball_processing.apparent_diameter import CRICKET_BALL_DIAMETER_M
 from .ball_3d import Ball3DPoint
 from .uncertainty import UncertaintyEstimator
+from .camera_rays import CameraRayBuilder
 from .depth_estimation import RayDepthEstimator
 
 logger = logging.getLogger("CricketBallSpeed.TrajectoryFitting")
@@ -190,18 +191,35 @@ class TrajectoryFitter:
         depth_priors = np.array(depth_priors, dtype=np.float64)
         depth_weights = np.array(depth_weights, dtype=np.float64)
 
-        # Compute initial guess
+        # Compute initial guess directly via 3D ray + optical-depth back-projection
+        ray_builder = CameraRayBuilder(self.camera)
         if initial_guess is None:
-            # Estimate Y0 from earliest reliable depth cue
-            cam_dist_behind = getattr(self.camera, "camera_distance_behind_near_stumps_m", 2.0)
-            y0_est = max(0.0, float(depth_priors[0] - cam_dist_behind))
+            r0 = ray_builder.build_ray(obs_valid[0].center[0], obs_valid[0].center[1])
+            p_start, _ = self.depth_estimator.estimate_point_along_ray(
+                r0, obs_valid[0].apparent_diameter_px
+            )
+            r_last = ray_builder.build_ray(obs_valid[-1].center[0], obs_valid[-1].center[1])
+            p_end, _ = self.depth_estimator.estimate_point_along_ray(
+                r_last, obs_valid[-1].apparent_diameter_px
+            )
             total_dt = max(1e-3, times[-1] - times[0])
-            vy_est = max(18.0, min(48.0, (depth_priors[-1] - depth_priors[0]) / total_dt))
-            p0 = np.array([0.0, y0_est, 2.15, 0.0, vy_est, -1.8], dtype=np.float64)
+            raw_vy = float((p_end[1] - p_start[1]) / total_dt)
+            vy_sign = -1.0 if raw_vy < -5.0 else 1.0
+            vy_est = vy_sign * max(18.0, min(48.0, abs(raw_vy)))
+            vx_est = float(np.clip((p_end[0] - p_start[0]) / total_dt, -10.0, 10.0))
+            p0 = np.array([
+                float(np.clip(p_start[0], -2.8, 2.8)),
+                float(np.clip(p_start[1], -2.0, 21.0)),
+                float(np.clip(p_start[2], 0.6, 3.0)),
+                vx_est,
+                vy_est,
+                -1.8,
+            ], dtype=np.float64)
         else:
             p0 = np.array(initial_guess, dtype=np.float64)
 
         cam_center = self.camera.optical_centre
+        R_cam = self.camera.R
 
         def objective(p: np.ndarray, active_indices: Optional[List[int]] = None) -> np.ndarray:
             x0, y0, z0, vx0, vy0, vz0 = p
@@ -221,26 +239,27 @@ class TrajectoryFitter:
                 x = x0 + vx0 * dt
                 y = y0 + vy0 * dt
                 z = z0 + vz0 * dt - 0.5 * self.g * (dt ** 2)
+                pos_w = np.array([x, y, z], dtype=np.float64)
 
                 # Reprojection to image plane
-                u_proj, v_proj = self.camera.project_point(np.array([x, y, z]))
+                u_proj, v_proj = self.camera.project_point(pos_w)
 
                 # Weighted pixel residuals
                 w_px = (conf / self.pixel_sigma)
                 residuals.append((u_proj - u_true) * w_px)
                 residuals.append((v_proj - v_true) * w_px)
 
-                # Heteroskedastic depth residual
-                dist_cam = float(np.linalg.norm(np.array([x, y, z]) - cam_center))
-                residuals.append((dist_cam - depth_prior) * w_d)
+                # Heteroskedastic optical-axis depth residual (both Z_cam in camera frame)
+                z_cam_model = float((R_cam @ (pos_w - cam_center))[2])
+                residuals.append((z_cam_model - depth_prior) * w_d)
 
             return np.array(residuals, dtype=np.float64)
 
         # Parameter bounds: [X0, Y0, Z0, VX0, VY0, VZ0]
-        # Vy between 10.0 m/s (~36 km/h slow spin) and 52.0 m/s (~187 km/h extreme pace)
+        vy_low, vy_high = (-52.0, -10.0) if p0[4] < 0 else (10.0, 52.0)
         bounds = (
-            [-2.5, -2.5, 0.5, -15.0, 10.0, -15.0],
-            [+2.5, +7.5, 3.2, +15.0, 52.0, +10.0]
+            [-3.0, -2.5, 0.4, -20.0, vy_low, -18.0],
+            [+3.0, +21.5, 3.2, +20.0, vy_high, +12.0]
         )
 
         # Ensure initial guess is strictly within bounds
@@ -299,7 +318,15 @@ class TrajectoryFitter:
 
         x0, y0, z0, vx0, vy0, vz0 = p_opt
 
-        # Compute final reprojection residuals and 3D point provenance
+        # Parameter Covariance & Velocity Uncertainty
+        cov = UncertaintyEstimator.compute_parameter_covariance(res_final.jac, res_final.fun)
+        sigmas = np.sqrt(np.maximum(0.0, np.diag(cov)))
+        sigma_vx, sigma_vy, sigma_vz = sigmas[3], sigmas[4], sigmas[5]
+        uncertainty_speed = UncertaintyEstimator.compute_speed_uncertainty(
+            vx0, vy0, vz0, sigma_vx, sigma_vy, sigma_vz
+        )
+
+        # Compute final reprojection residuals and 3D point provenance with formal uncertainty
         final_errors = []
         fitted_points: List[Ball3DPoint] = []
 
@@ -318,32 +345,29 @@ class TrajectoryFitter:
 
             is_inlier = (idx in active_indices)
             dist_cam = float(np.linalg.norm(pos_3d - cam_center))
+            pos_sigmas = np.array([
+                np.sqrt(max(1e-6, cov[axis, axis] + (dt ** 2) * cov[axis + 3, axis + 3] + 2.0 * dt * cov[axis, axis + 3]))
+                for axis in range(3)
+            ], dtype=np.float64)
+            _, diam_var_m2 = self.depth_estimator.estimate_depth_and_variance(o.apparent_diameter_px)
 
             fitted_points.append(Ball3DPoint(
                 frame_index=o.frame_index,
                 timestamp_sec=o.timestamp_sec,
                 position_xyz=pos_3d,
-                uncertainty_xyz=np.array([0.03, 0.12, 0.03]),
+                uncertainty_xyz=pos_sigmas,
                 source="ray_fitted",
-                point_type="OBSERVED" if is_inlier else "PREDICTED",
+                point_type="OBSERVED" if is_inlier else "REJECTED",
                 is_real_detection=is_inlier,
                 reprojection_error_px=err,
                 depth_from_camera_m=dist_cam,
-                depth_uncertainty_m=float(np.sqrt(1.0 / max(1e-4, depth_weights[idx]))),
+                depth_uncertainty_m=float(np.sqrt(max(1e-6, diam_var_m2))),
                 observation_confidence=float(o.confidence),
                 velocity_xyz=vel_3d
             ))
 
         inlier_errors = [final_errors[idx] for idx in active_indices]
         rmse_px = float(np.sqrt(np.mean(np.array(inlier_errors) ** 2))) if inlier_errors else 0.0
-
-        # Parameter Covariance & Velocity Uncertainty
-        cov = UncertaintyEstimator.compute_parameter_covariance(res_final.jac, res_final.fun)
-        sigmas = np.sqrt(np.maximum(0.0, np.diag(cov)))
-        sigma_vx, sigma_vy, sigma_vz = sigmas[3], sigmas[4], sigmas[5]
-        uncertainty_speed = UncertaintyEstimator.compute_speed_uncertainty(
-            vx0, vy0, vz0, sigma_vx, sigma_vy, sigma_vz
-        )
 
         # Depth Observability Check
         # Evaluate Jacobian conditioning (sigma_max / sigma_min = sqrt(eig_max / eig_min of J^T J))

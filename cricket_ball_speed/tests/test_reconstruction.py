@@ -104,6 +104,35 @@ class TestReconstruction(unittest.TestCase):
         # Uncertainty at 4px must be over 20x larger than at 30px
         self.assertGreater(sigma_far / sigma_near, 20.0)
 
+    def test_optical_depth_vs_ray_distance_on_off_axis_ray(self):
+        """
+        Section 8 Geometry Audit:
+        Verifies optical-axis depth Z is converted to Euclidean ray distance lambda = Z / d_z
+        for off-axis rays rather than conflating Z with Euclidean ray distance.
+        """
+        ray_builder = CameraRayBuilder(self.camera)
+        depth_est = RayDepthEstimator(self.camera, ball_diameter_m=0.0715, pixel_diameter_noise_std=0.75)
+
+        # Pick an off-axis pixel far from image center (u=1600, v=220)
+        u_off, v_off = 1600.0, 220.0
+        ray = ray_builder.build_ray(u_off, v_off)
+        d_cam = (self.camera.R @ ray.direction.reshape((3, 1))).flatten()
+        d_z = float(d_cam[2])
+        self.assertLess(d_z, 0.96)  # Strongly off-axis ray
+
+        apparent_diam_px = 12.0
+        z_cam_expected, _ = depth_est.estimate_depth_and_variance(apparent_diam_px)
+        pt_3d, _ = depth_est.estimate_point_along_ray(ray, apparent_diam_px)
+
+        # Back-converted camera-frame Z must match optical-axis depth Z_cam_expected
+        z_cam_actual = depth_est.world_point_optical_depth(pt_3d)
+        self.assertAlmostEqual(z_cam_actual, z_cam_expected, places=5)
+
+        # Euclidean ray distance must equal Z_cam / d_z (> Z_cam)
+        ray_dist_actual = float(np.linalg.norm(pt_3d - self.camera.optical_centre))
+        self.assertAlmostEqual(ray_dist_actual, z_cam_expected / d_z, places=5)
+        self.assertGreater(ray_dist_actual, z_cam_expected + 0.3)
+
     # -------------------------------------------------------------------------
     # 3. Known Synthetic Ballistic Trajectory Speed Recovery
     # -------------------------------------------------------------------------
@@ -137,11 +166,12 @@ class TestReconstruction(unittest.TestCase):
             y_t = gt_y0 + gt_vy0 * t
             z_t = gt_z0 + gt_vz0 * t - 0.5 * g * (t ** 2)
 
-            u, v = self.camera.project_point(np.array([x_t, y_t, z_t]))
+            pos_w = np.array([x_t, y_t, z_t])
+            u, v = self.camera.project_point(pos_w)
 
-            # Non-constant apparent diameter: decreases as ball flies away
-            dist_cam = float(np.linalg.norm(np.array([x_t, y_t, z_t]) - self.camera.optical_centre))
-            diam_px = (1800.0 * 0.0715) / dist_cam
+            # Non-constant apparent diameter from camera-frame optical-axis depth Z_cam:
+            z_cam = float((self.camera.R @ (pos_w - self.camera.optical_centre))[2])
+            diam_px = (1800.0 * 0.0715) / z_cam
 
             half_d = diam_px / 2.0
             bbox = [u - half_d, v - half_d, u + half_d, v + half_d]

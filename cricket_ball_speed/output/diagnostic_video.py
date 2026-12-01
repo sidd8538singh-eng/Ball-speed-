@@ -70,6 +70,17 @@ class DiagnosticVideoRenderer:
         h, w = frame.shape[:2]
 
         # ---------------------------------------------------------------------
+        # 0. Reference Geometry: DRS Line, Wickets, and Pitch Corners
+        # ---------------------------------------------------------------------
+        drs = hud_info.get("drs_line")
+        if isinstance(drs, dict) and drs.get("near_point") and drs.get("far_point"):
+            np_pt = (int(round(drs["near_point"][0])), int(round(drs["near_point"][1])))
+            fp_pt = (int(round(drs["far_point"][0])), int(round(drs["far_point"][1])))
+            cv2.line(overlay, np_pt, fp_pt, (255, 210, 0), 2, cv2.LINE_AA)
+            cv2.circle(overlay, np_pt, 5, (0, 255, 180), -1, cv2.LINE_AA)
+            cv2.circle(overlay, fp_pt, 5, (0, 200, 255), -1, cv2.LINE_AA)
+
+        # ---------------------------------------------------------------------
         # 1. Raw, Accepted, and Rejected Ball Detections
         # ---------------------------------------------------------------------
         for det in frame_raw_dets:
@@ -210,7 +221,8 @@ def generate_diagnostic_video(
     trajectory_result: Optional[Any] = None,
     release_speed: Optional[Any] = None,
     qc_result: Optional[Any] = None,
-    fps: float = 60.0
+    fps: float = 60.0,
+    drs_line: Optional[Any] = None,
 ) -> str:
     """
     Renders the diagnostic engineering video.
@@ -320,6 +332,7 @@ def generate_diagnostic_video(
         if rmse_val is not None:
             rmse_str = f"{rmse_val:.2f} px"
 
+    drs_dict = drs_line.to_dict() if hasattr(drs_line, "to_dict") else drs_line
     hud_info = {
         "status": status_str,
         "quality_score": quality_score,
@@ -330,6 +343,7 @@ def generate_diagnostic_video(
         "fps": out_fps,
         "rejection_reason": rej_reason,
         "c2_projected_pixel": c2_projected_px,
+        "drs_line": drs_dict,
     }
 
     observed_history: List[Tuple[int, int]] = []

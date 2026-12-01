@@ -336,7 +336,7 @@ class BowlerPoseEstimator:
             results = self._model.predict(
                 crop_img,
                 conf=max(0.30, self.conf_threshold - 0.10),
-                imgsz=640,
+                imgsz=1280,
                 device=self.device if self.device != "auto" else None,
                 verbose=False,
             )

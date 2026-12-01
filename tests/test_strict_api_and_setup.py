@@ -22,8 +22,7 @@ class TestStrictAPIAndSetup(unittest.TestCase):
     def setUpClass(cls):
         cls.client = TestClient(app)
 
-    def test_calibrate_rejects_excessive_setback_over_6m(self):
-        """Camera setback > 6m must be rejected as INVALID_CAMERA_SETUP."""
+    def _build_calib_payload(self, cam_pos):
         w, h = 1280, 720
         fx = 1400.0
         K = np.array([[fx, 0, w / 2.0], [0, fx, h / 2.0], [0, 0, 1]], dtype=np.float64)
@@ -35,7 +34,7 @@ class TestStrictAPIAndSetup(unittest.TestCase):
         ])
         R_w2c = np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]]) @ R_pitch.T
         rvec, _ = cv2.Rodrigues(R_w2c)
-        C = np.array([0.0, -7.5, 2.0])  # 7.5m setback (> 6.0m limit)
+        C = np.array(cam_pos, dtype=np.float64)
         tvec = -R_w2c @ C
 
         obj_pts = np.array([
@@ -47,7 +46,7 @@ class TestStrictAPIAndSetup(unittest.TestCase):
         proj, _ = cv2.projectPoints(obj_pts, rvec, tvec, K, None)
         p = proj.reshape((-1, 2))
 
-        payload = {
+        return {
             "image_points": {
                 "near_base": [float(p[0, 0]), float(p[0, 1])],
                 "near_top": [float(p[1, 0]), float(p[1, 1])],
@@ -58,11 +57,31 @@ class TestStrictAPIAndSetup(unittest.TestCase):
             "image_height": h,
             "initial_focal_length_px": fx,
         }
-        res = self.client.post("/api/calibrate", json=payload)
-        self.assertEqual(res.status_code, 200)
-        data = res.json()
-        self.assertFalse(data["success"])
-        self.assertIn("INVALID_CAMERA_SETUP", data["message"])
+
+    def test_calibrate_accepts_camera_behind_near_stumps_at_any_distance(self):
+        """Camera behind near stumps (>= 0m) passes both Stumps & DRS stages regardless of distance."""
+        for pos in ([0.0, -4.5, 2.0], [0.0, -7.5, 2.0], [1.5, -10.5, 2.4]):
+            payload = self._build_calib_payload(pos)
+            res = self.client.post("/api/calibrate", json=payload)
+            self.assertEqual(res.status_code, 200)
+            data = res.json()
+            self.assertTrue(data["success"], msg=f"Expected behind-stumps calibration at {pos} to succeed: {data.get('message')}")
+            self.assertEqual(data["stumps_calibration_status"], "VALID")
+            self.assertEqual(data["drs_line_calibration_status"], "VALID")
+            self.assertEqual(data["combined_calibration_status"], "VALID")
+
+    def test_calibrate_rejects_camera_in_front_of_stumps(self):
+        """Camera in front of near stumps (Y > 0) must fail Stage 1 and block Stage 2."""
+        for bad_pos in ([0.0, 1.5, 2.0], [0.5, 3.0, 2.0]):
+            payload = self._build_calib_payload(bad_pos)
+            res = self.client.post("/api/calibrate", json=payload)
+            self.assertEqual(res.status_code, 200)
+            data = res.json()
+            self.assertFalse(data["success"], msg=f"Expected in-front camera position {bad_pos} to be rejected")
+            self.assertEqual(data["stumps_calibration_status"], "INVALID")
+            self.assertEqual(data["drs_line_calibration_status"], "INVALID")
+            self.assertEqual(data["combined_calibration_status"], "INVALID")
+            self.assertIn("INVALID_CAMERA_SETUP", data.get("message", ""))
 
     def test_live_service_telemetry_never_fabricates_speed(self):
         """LiveCameraService returns NOT_MEASURED and None speeds on blank frame."""

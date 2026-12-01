@@ -14,7 +14,7 @@ class RejectionReason(str, Enum):
     # Gate 2: Calibration & Video Setup Validity
     CAMERA_CALIBRATION_FAILED = "CAMERA_CALIBRATION_FAILED: Failed to solve valid camera pose."
     PERSPECTIVE_GEOMETRY_INVALID = "PERSPECTIVE_GEOMETRY_INVALID: Calibration points violate perspective geometry."
-    INVALID_CAMERA_SETUP = "INVALID_CAMERA_SETUP: Camera setup or setback validation failed."
+    INVALID_CAMERA_SETUP = "INVALID_CAMERA_SETUP: Camera calibration or setup validation failed."
     STUMP_DETECTION_FAILED = "STUMP_DETECTION_FAILED: Required near and far wickets could not be reliably detected."
 
     # Gate 3: Reprojection Error

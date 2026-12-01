@@ -36,15 +36,17 @@ class DetectionManager:
         bowler_detector: Optional[BowlerDetector] = None,
         stumps_detector: Optional[StumpsDetector] = None,
         pitch_detector: Optional[PitchDetector] = None,
-        stumps_interval: int = 10,
-        bowler_interval: int = 1
+        stumps_interval: int = 1,
+        bowler_interval: int = 1,
+        pitch_interval: int = 10,
     ):
         self.ball_detector = ball_detector
         self.bowler_detector = bowler_detector
         self.stumps_detector = stumps_detector
         self.pitch_detector = pitch_detector
-        self.stumps_interval = stumps_interval
-        self.bowler_interval = max(1, bowler_interval)
+        self.stumps_interval = max(1, int(stumps_interval))
+        self.bowler_interval = max(1, int(bowler_interval))
+        self.pitch_interval = max(1, int(pitch_interval))
         self._last_bowler: Optional[BowlerObservation] = None
 
         # Structured historical stores
@@ -108,9 +110,9 @@ class DetectionManager:
             if stumps_cands:
                 self.stumps_observations[frame_idx] = stumps_cands
 
-        # 4. Optional pitch detector
+        # 4. Optional pitch detector (initial & periodic monitoring)
         pitch_cand: Optional[Dict[str, Any]] = None
-        if self.pitch_detector is not None and frame_idx == 0:
+        if self.pitch_detector is not None and (frame_idx % self.pitch_interval == 0 or frame_idx == 0):
             pitch_cand = self.pitch_detector.detect(frame_bgr, frame_idx)
             if pitch_cand:
                 self.pitch_observations[frame_idx] = pitch_cand

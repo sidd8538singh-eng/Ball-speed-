@@ -109,6 +109,7 @@ class QualityControlPipeline:
         mean_observation_quality: Optional[float] = None,
         camera_setup_valid: Optional[bool] = None,
         setup_rejection_reason: Optional[str] = None,
+        stumps_drift_detected: bool = False,
     ) -> QualityControlResult:
         """
         Executes complete quality control audit across all 10 gates.
@@ -120,13 +121,14 @@ class QualityControlPipeline:
         # =====================================================================
         # Gate 1: Camera Stability Validation
         # =====================================================================
-        checks["camera_stability"] = bool(is_camera_stable)
+        stable_ok = bool(is_camera_stable) and (not bool(stumps_drift_detected))
+        checks["camera_stability"] = stable_ok
         details["camera_stability"] = {
-            "passed": bool(is_camera_stable),
-            "measured": "STABLE" if is_camera_stable else "UNSTABLE",
+            "passed": stable_ok,
+            "measured": "STABLE" if stable_ok else ("STUMPS_DRIFT" if stumps_drift_detected else "UNSTABLE"),
             "required": "STABLE",
         }
-        if not is_camera_stable:
+        if not stable_ok:
             failures.append(RejectionReason.CAMERA_UNSTABLE.value)
 
         # =====================================================================
@@ -222,21 +224,26 @@ class QualityControlPipeline:
             )
 
         # =====================================================================
-        # Gate 5: Release Confidence / Ball Trajectory Start Height
+        # Gate 5: Release Confidence / Ball Trajectory Start Height & Zone
         # =====================================================================
         rel_ok = False
         rel_conf = 0.0
         rel_h = None
+        rel_y0 = None
+        max_rel_y0 = 5.5
         if release_event is not None and release_event.is_valid:
             rel_conf = float(release_event.confidence)
             conf_ok = rel_conf >= self.min_release_conf
             height_ok = True
-            # Check 3D release height if trajectory fit provided
+            y0_ok = True
+            # Check 3D release height and longitudinal release zone if trajectory fit provided
             if trajectory_result is not None and trajectory_result.is_valid:
                 rel_h = float(trajectory_result.z0)
                 height_ok = (self.min_release_height <= rel_h <= self.max_release_height)
+                rel_y0 = float(getattr(trajectory_result, "y0", 0.0))
+                y0_ok = (rel_y0 <= max_rel_y0)
 
-            rel_ok = conf_ok and height_ok
+            rel_ok = conf_ok and height_ok and y0_ok
             checks["release_confidence"] = rel_ok
             details["release_confidence"] = {
                 "passed": rel_ok,
@@ -244,10 +251,16 @@ class QualityControlPipeline:
                 "min_confidence_required": self.min_release_conf,
                 "release_height_m": round(rel_h, 3) if rel_h is not None else None,
                 "height_bounds_m": [self.min_release_height, self.max_release_height],
+                "release_y0_m": round(rel_y0, 3) if rel_y0 is not None else None,
+                "max_release_y0_m": max_rel_y0,
             }
             if not conf_ok:
                 failures.append(
                     f"{RejectionReason.RELEASE_CONFIDENCE_LOW.value} ({rel_conf:.2f} < {self.min_release_conf:.2f})"
+                )
+            elif not y0_ok:
+                failures.append(
+                    f"{RejectionReason.RELEASE_NOT_FOUND.value} (First observed trajectory y0={rel_y0:.2f}m > {max_rel_y0:.2f}m)"
                 )
             elif not height_ok:
                 failures.append(
@@ -422,3 +435,78 @@ class QualityControlPipeline:
                 "failed_gates": total_count - passed_count,
             }
         )
+
+    def audit_c1_c2(
+        self,
+        video_fps: float,
+        is_camera_stable: bool,
+        reprojection_report: Optional[ReprojectionReport],
+        num_ball_detections: int,
+        trajectory_result: Optional[TrajectoryFitResult],
+        c1_c2_result: Optional[C1C2SpeedResult],
+        camera_model: Optional[CameraModel] = None,
+        is_timestamp_valid: bool = True,
+        max_consecutive_missing_frames: int = 0,
+        mean_observation_quality: Optional[float] = None,
+        camera_setup_valid: Optional[bool] = None,
+        setup_rejection_reason: Optional[str] = None,
+        stumps_drift_detected: bool = False,
+    ) -> Tuple[bool, Optional[str]]:
+        """
+        Independent C1-C2 measurement audit without any release/bowler dependency.
+        Validates camera stability, two-stump DRS calibration, reprojection quality,
+        timestamps/FPS, real ball observation density, 3D trajectory fit quality, and
+        valid C1-C2 real-detection baseline bounds.
+        """
+        if not is_camera_stable or stumps_drift_detected:
+            return False, RejectionReason.CAMERA_UNSTABLE.value
+
+        if camera_setup_valid is False or camera_model is None:
+            return False, (setup_rejection_reason or RejectionReason.CAMERA_CALIBRATION_FAILED.value)
+        model_valid = getattr(camera_model, "is_valid", True)
+        if (
+            not model_valid
+            or not np.isfinite(camera_model.fx)
+            or not np.isfinite(camera_model.fy)
+            or camera_model.fx <= 0
+            or camera_model.fy <= 0
+        ):
+            return False, RejectionReason.CAMERA_CALIBRATION_FAILED.value
+
+        if reprojection_report is None or not reprojection_report.is_acceptable or reprojection_report.mean_error_px > self.max_reproj:
+            return False, RejectionReason.REPROJECTION_ERROR_HIGH.value
+
+        if not is_timestamp_valid:
+            return False, RejectionReason.TIMESTAMP_IRREGULAR.value
+        if video_fps < self.min_fps:
+            return False, RejectionReason.FRAMERATE_TOO_LOW.value
+
+        if num_ball_detections < self.min_dets:
+            return False, f"{RejectionReason.INSUFFICIENT_BALL_DETECTIONS.value} (Found {num_ball_detections} < {self.min_dets})"
+        if max_consecutive_missing_frames > self.max_pred_gap:
+            return False, f"{RejectionReason.LONG_PREDICTION_GAP.value} (Gap: {max_consecutive_missing_frames} > {self.max_pred_gap})"
+        if mean_observation_quality is not None and mean_observation_quality < self.min_obs_quality:
+            return False, RejectionReason.OBSERVATION_QUALITY_LOW.value
+
+        if trajectory_result is None or not trajectory_result.is_converged or not trajectory_result.is_valid:
+            return False, RejectionReason.TRAJECTORY_DIVERGED.value
+        depth_score = getattr(trajectory_result, "depth_observability_score", 1.0)
+        if depth_score < self.min_depth_obs:
+            return False, RejectionReason.DEPTH_UNCERTAINTY_HIGH.value
+        if trajectory_result.rmse_pixels > self.max_traj_rmse:
+            return False, RejectionReason.TRAJECTORY_RESIDUAL_HIGH.value
+        if getattr(trajectory_result, "uncertainty_speed_kmh", 0.0) > self.max_speed_unc:
+            return False, RejectionReason.SPEED_UNCERTAINTY_EXCESSIVE.value
+
+        if c1_c2_result is None or not c1_c2_result.is_valid or c1_c2_result.status != "MEASURED":
+            reason = getattr(c1_c2_result, "rejection_reason", None) if c1_c2_result else None
+            return False, reason or RejectionReason.SPEED_NOT_COMPUTED.value
+
+        if (c1_c2_result.c2_pos_m[1] - c1_c2_result.c1_pos_m[1]) <= 0.5:
+            return False, RejectionReason.BALL_DIRECTION_INVALID.value
+
+        spd = float(c1_c2_result.average_speed_km_h)
+        if not (self.min_speed <= spd <= self.max_speed):
+            return False, f"{RejectionReason.SPEED_OUT_OF_RANGE.value} ({spd:.1f} km/h)"
+
+        return True, None

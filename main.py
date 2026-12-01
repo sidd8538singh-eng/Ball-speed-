@@ -1,5 +1,5 @@
 """
-Master Orchestrator Entry Point: Zoota-Style Cricket Ball Speed Analyzer.
+Master Orchestrator Entry Point: Cricket Ball Speed Analyzer.
 Supports both:
   1. FastAPI Server (Live Camera WebSocket + REST API + Web Frontend)
   2. Standalone CLI delivery analysis pipeline

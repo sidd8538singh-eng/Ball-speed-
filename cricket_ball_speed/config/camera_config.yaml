@@ -30,15 +30,11 @@ physical_dimensions:
   popping_crease_offset_m: 1.2192
 
 camera_mounting:
-  # Target mounting position relative to near stumps (A = 0,0,0)
-  nominal_camera_height_m: 2.0
-  nominal_camera_distance_behind_m: 2.0  # Camera Y is -2.0 m
-  
-  # Acceptable tolerances for physical installation check
-  camera_height_min_m: 1.4
-  camera_height_max_m: 2.8
-  camera_distance_behind_min_m: 1.0
-  camera_distance_behind_max_m: 4.0
+  # Camera must be positioned behind the near wicket (>= 0.0m), regardless of distance
+  require_behind_near_wicket: true
+  wicket_distance_tolerance_m: 0.01
+  camera_height_min_m: 0.30
+  camera_height_max_m: 5.00
 
 calibration_constraints:
   # Reprojection error limits across the 8 reference points

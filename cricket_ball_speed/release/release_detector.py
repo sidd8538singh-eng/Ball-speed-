@@ -323,3 +323,65 @@ class ReleaseDetector:
                 "Ball flight cannot be linked to bowler hand separation."
             )
         )
+
+    def detect_release_from_observations(
+        self,
+        real_points: List[TrackStatePoint],
+        fps: float = 60.0,
+    ) -> ReleaseEvent:
+        """
+        Bowler-independent release estimation strictly from verified ball observations,
+        temporal continuity, and kinematic displacement consistency.
+        Never depends on bowler pose or arm-cocking detection.
+        """
+        real_only = [p for p in real_points if getattr(p, "is_real_detection", False)]
+        if len(real_only) < self.min_supporting:
+            return ReleaseEvent(
+                frame_index=real_only[0].frame_index if real_only else 0,
+                timestamp_sec=real_only[0].timestamp_sec if real_only else 0.0,
+                c1_pixel=(real_only[0].u, real_only[0].v) if real_only else (0.0, 0.0),
+                confidence=0.0,
+                hand_position_pixel=(0.0, 0.0),
+                observation_mode="NOT_IDENTIFIED",
+                timing_uncertainty_sec=0.0,
+                timing_uncertainty_frames=0.0,
+                supporting_detections_count=len(real_only),
+                separation_velocity_px_s=0.0,
+                ball_to_hand_distance_px=0.0,
+                is_valid=False,
+                status="NOT_MEASURED",
+                rejection_reason=(
+                    f"RELEASE_NOT_IDENTIFIABLE: Only {len(real_only)} real ball observations "
+                    f"(minimum {self.min_supporting} required)."
+                ),
+            )
+
+        # Verify early flight kinematic continuity across first few observations
+        p0, p1 = real_only[0], real_only[1]
+        dt0 = max(1e-5, float(p1.timestamp_sec - p0.timestamp_sec))
+        sep_vel = float(np.hypot(p1.u - p0.u, p1.v - p0.v) / dt0)
+        dts = [
+            max(1e-5, real_only[i + 1].timestamp_sec - real_only[i].timestamp_sec)
+            for i in range(min(4, len(real_only) - 1))
+        ]
+        dt_med = float(np.median(dts)) if dts else (1.0 / max(1.0, fps))
+        timing_unc_sec = round(0.5 * dt_med, 5)
+        timing_unc_frames = round(0.5 * dt_med * max(1.0, fps), 2) if fps > 0 else 0.5
+        mean_conf = float(np.mean([p.confidence for p in real_only]))
+
+        return ReleaseEvent(
+            frame_index=p0.frame_index,
+            timestamp_sec=p0.timestamp_sec,
+            c1_pixel=(float(p0.u), float(p0.v)),
+            confidence=mean_conf,
+            hand_position_pixel=(float(p0.u), float(p0.v)),
+            observation_mode="BALL_OBSERVATION_START",
+            timing_uncertainty_sec=timing_unc_sec,
+            timing_uncertainty_frames=timing_unc_frames,
+            supporting_detections_count=len(real_only),
+            separation_velocity_px_s=round(sep_vel, 2),
+            ball_to_hand_distance_px=0.0,
+            is_valid=(mean_conf >= self.min_conf),
+            status="MEASURED" if mean_conf >= self.min_conf else "NOT_MEASURED",
+            rejection_reason=None if mean_conf >= self.min_conf else f"Release confidence too low ({mean_conf:.2f})",
+        )

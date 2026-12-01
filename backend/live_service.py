@@ -203,12 +203,22 @@ class LiveCameraService:
                     self.camera_model = CameraModel.from_dict(cam_params)
                     self.camera_setup_validation = {
                         "is_valid": True,
+                        "stumps_calibration_status": calib_dict.get("stumps_calibration_status", "VALID"),
+                        "drs_line_calibration_status": calib_dict.get("drs_line_calibration_status", "VALID"),
+                        "combined_calibration_status": calib_dict.get("combined_calibration_status", "VALID"),
+                        "stumps_calibration_report": calib_dict.get("stumps_calibration_report"),
+                        "drs_line_calibration_report": calib_dict.get("drs_line_calibration_report"),
                         "setback_m": cam_params.get("camera_distance_behind_stumps_m"),
                         "wicket_distance_m": 20.12,
                     }
                 else:
                     self.camera_setup_validation = {
                         "is_valid": False,
+                        "stumps_calibration_status": calib_dict.get("stumps_calibration_status", "INVALID"),
+                        "drs_line_calibration_status": calib_dict.get("drs_line_calibration_status", "INVALID"),
+                        "combined_calibration_status": calib_dict.get("combined_calibration_status", "INVALID"),
+                        "stumps_calibration_report": calib_dict.get("stumps_calibration_report"),
+                        "drs_line_calibration_report": calib_dict.get("drs_line_calibration_report"),
                         "rejection_reason": calib_dict.get("message", "INVALID_CAMERA_SETUP"),
                     }
 

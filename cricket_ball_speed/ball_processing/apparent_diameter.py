@@ -34,8 +34,11 @@ class ApparentDiameterEstimator:
         aspect_ratio = max(w, h) / min(w, h)
 
         # In fast bowling (120-150 km/h), motion blur elongates the ball along the trajectory.
-        # The smaller dimension is a less blurred estimate of diameter:
-        effective_diameter = float(np.sqrt(w * h))
+        # The minor axis perpendicular to motion is less distorted by blur; use it when elongated.
+        if aspect_ratio > 1.35:
+            effective_diameter = float(min(w, h))
+        else:
+            effective_diameter = float(np.sqrt(w * h))
         return effective_diameter, aspect_ratio
 
     def estimate_depth_from_diameter(

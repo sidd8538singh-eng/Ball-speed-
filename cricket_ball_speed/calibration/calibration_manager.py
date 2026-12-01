@@ -31,6 +31,12 @@ from .automatic_stump_calibration import (
 )
 from .pitch_geometry import PitchGeometryEngine, PitchDetectionResult, PitchCorners
 from .calibration_storage import CalibrationStorage, StoredCalibration
+from .two_stage_calibration import (
+    StumpsCalibrationReport,
+    DRSLineCalibrationReport,
+    evaluate_stumps_calibration,
+    evaluate_drs_line_calibration,
+)
 
 logger = logging.getLogger("CricketBallSpeed.CalibManager")
 
@@ -46,6 +52,12 @@ class CalibrationResult:
     reprojection_report: Optional[ReprojectionReport] = None
     drs_line: Optional[DRSLine] = None
     pitch_corners: Optional[PitchCorners] = None
+    pitch_status: str = "UNAVAILABLE"   # VALID | INVALID | UNAVAILABLE
+    stumps_calibration_status: str = "INVALID"      # VALID | INVALID
+    drs_line_calibration_status: str = "INVALID"    # VALID | INVALID
+    combined_calibration_status: str = "INVALID"    # VALID | INVALID
+    stumps_calibration_report: Optional[StumpsCalibrationReport] = None
+    drs_line_calibration_report: Optional[DRSLineCalibrationReport] = None
     image_points: Dict[str, Optional[Tuple[float, float]]] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
     video_hash: Optional[str] = None
@@ -84,6 +96,16 @@ class CalibrationResult:
             "camera_parameters": cam_dict,
             "drs_line": self.drs_line.to_dict() if self.drs_line else None,
             "pitch_corners": self.pitch_corners.to_dict() if self.pitch_corners else None,
+            "pitch_status": self.pitch_status,
+            "stumps_calibration_status": self.stumps_calibration_status,
+            "drs_line_calibration_status": self.drs_line_calibration_status,
+            "combined_calibration_status": self.combined_calibration_status,
+            "stumps_calibration_report": (
+                self.stumps_calibration_report.to_dict() if self.stumps_calibration_report else None
+            ),
+            "drs_line_calibration_report": (
+                self.drs_line_calibration_report.to_dict() if self.drs_line_calibration_report else None
+            ),
             "image_points": {
                 k: [round(c, 2) for c in v] if v is not None else None
                 for k, v in self.image_points.items()
@@ -140,6 +162,78 @@ class CalibrationManager:
     def set_active_calibration(self, calib: Optional[CalibrationResult]):
         self._active_calibration = calib
 
+    def _run_two_stage_validation(
+        self,
+        camera_model: Optional[CameraModel],
+        reprojection_report: Optional[ReprojectionReport],
+        drs_line: Optional[DRSLine] = None,
+        image_points: Optional[Dict[str, Optional[Tuple[float, float]]]] = None,
+        uncertainty_report: Optional[Any] = None,
+        require_behind_near_wicket: bool = True,
+        require_in_bounds: bool = False,
+        near_confidence: float = 1.0,
+        far_confidence: float = 1.0,
+        pitch_status: str = "UNAVAILABLE",
+    ) -> Tuple[bool, Optional[str], Dict[str, Any], StumpsCalibrationReport, DRSLineCalibrationReport]:
+        """Runs Stage 1 (Stumps Calibration) then Stage 2 (DRS Line Calibration) sequentially."""
+        min_behind = float(self.validator.min_dist) if self.validator.min_dist is not None else 0.0
+        min_h = float(getattr(self.validator, "min_height", 0.30))
+        max_h = float(getattr(self.validator, "max_height", 5.00))
+
+        stumps_rep = evaluate_stumps_calibration(
+            camera_model=camera_model,
+            reprojection_report=reprojection_report,
+            wicket_distance_m=float(self.geometry.wicket_distance_m),
+            stump_height_m=float(self.geometry.stump_height_m),
+            image_points=image_points,
+            near_confidence=near_confidence,
+            far_confidence=far_confidence,
+            max_reprojection_error_px=self.max_reprojection_error_px,
+            require_behind_near_wicket=require_behind_near_wicket,
+            min_camera_behind_m=min_behind,
+            min_height_m=min_h,
+            max_height_m=max_h,
+            pitch_status=pitch_status,
+            uncertainty_report=uncertainty_report,
+        )
+
+        drs_rep = evaluate_drs_line_calibration(
+            stumps_report=stumps_rep,
+            camera_model=camera_model,
+            drs_line=drs_line,
+            image_points=image_points,
+            stump_height_m=float(self.geometry.stump_height_m),
+            max_reprojection_error_px=self.max_reprojection_error_px,
+            require_in_bounds=require_in_bounds,
+        )
+
+        combined_valid = bool(stumps_rep.is_valid and drs_rep.is_valid)
+        combined_failures = list(stumps_rep.failures)
+        if stumps_rep.is_valid:
+            combined_failures.extend(drs_rep.failures)
+
+        details: Dict[str, Any] = {
+            "is_valid": combined_valid,
+            "stumps_calibration_status": stumps_rep.status,
+            "drs_line_calibration_status": drs_rep.status,
+            "combined_calibration_status": "VALID" if combined_valid else "INVALID",
+            "stumps_calibration_report": stumps_rep.to_dict(),
+            "drs_line_calibration_report": drs_rep.to_dict(),
+            "setback_m": stumps_rep.camera_distance_to_near_wicket_m,
+            "camera_height_m": stumps_rep.camera_height_m,
+            "drs_line_valid": drs_rep.is_valid,
+            "wicket_distance_m": round(float(self.geometry.wicket_distance_m), 4),
+            "wicket_distance_valid": stumps_rep.wicket_distance_valid,
+            "reprojection_valid": (
+                reprojection_report is not None
+                and reprojection_report.is_acceptable
+                and reprojection_report.mean_error_px <= self.max_reprojection_error_px
+            ),
+            "orientation_valid": stumps_rep.is_valid,
+            "failures": combined_failures,
+        }
+        return combined_valid, (combined_failures[0] if combined_failures else None), details, stumps_rep, drs_rep
+
     def validate_camera_setup(
         self,
         camera_model: Optional[CameraModel],
@@ -147,136 +241,26 @@ class CalibrationManager:
         drs_line: Optional[DRSLine] = None,
         image_points: Optional[Dict[str, Optional[Tuple[float, float]]]] = None,
         uncertainty_report: Optional[Any] = None,
-        require_setback_within_6m: bool = True,
+        require_behind_near_wicket: bool = True,
         require_in_bounds: bool = False,
+        near_confidence: float = 1.0,
+        far_confidence: float = 1.0,
+        pitch_status: str = "UNAVAILABLE",
     ) -> Tuple[bool, Optional[str], Dict[str, Any]]:
-        """
-        Validates mandatory camera setup and two-stump DRS calibration requirements:
-          1. Camera positioned behind near stumps (optical_centre Y < 0).
-          2. Camera setback from near stumps within 0-6 metres.
-          3. Near & far wickets properly ordered (far_base Y < near_base Y, near taller than far).
-          4. DRS line valid with exact 20.12m wicket separation.
-          5. Valid camera intrinsics, forward optical axis, and acceptable reprojection error.
-        """
-        failures: List[str] = []
-        details: Dict[str, Any] = {
-            "camera_behind_near_stumps": False,
-            "setback_m": None,
-            "setback_within_6m": False,
-            "drs_line_valid": False,
-            "wicket_distance_m": round(float(self.geometry.wicket_distance_m), 4),
-            "wicket_distance_valid": False,
-            "reprojection_valid": False,
-            "orientation_valid": False,
-        }
-
-        if abs(self.geometry.wicket_distance_m - 20.12) > 1e-3:
-            failures.append(
-                f"INVALID_CAMERA_SETUP: Wicket separation is {self.geometry.wicket_distance_m:.3f}m, expected exactly 20.120m."
-            )
-        else:
-            details["wicket_distance_valid"] = True
-
-        if drs_line is None:
-            failures.append("INVALID_CAMERA_SETUP: DRS line missing.")
-        elif abs(float(drs_line.real_distance_m) - 20.12) > 1e-3:
-            failures.append(
-                f"INVALID_CAMERA_SETUP: DRS line real_distance_m={drs_line.real_distance_m:.3f}m != 20.120m."
-            )
-        elif drs_line.far_point[1] >= drs_line.near_point[1] or drs_line.pixel_length < 50.0:
-            failures.append("INVALID_CAMERA_SETUP: DRS line perspective or pixel length invalid.")
-        elif not drs_line.is_valid:
-            non_bounds_notes = [n for n in (drs_line.validation_notes or []) if "outside image bounds" not in n]
-            if require_in_bounds or non_bounds_notes or not drs_line.validation_notes:
-                notes = "; ".join(drs_line.validation_notes) if drs_line.validation_notes else "DRS line invalid"
-                failures.append(f"INVALID_CAMERA_SETUP: {notes}")
-            else:
-                details["drs_line_valid"] = True
-        else:
-            details["drs_line_valid"] = True
-
-        if image_points:
-            nb = image_points.get("near_base")
-            nt = image_points.get("near_top")
-            fb = image_points.get("far_base")
-            ft = image_points.get("far_top")
-            if nb is None or nt is None or fb is None or ft is None:
-                failures.append("STUMP_DETECTION_FAILED: Missing one or more mandatory near/far wicket landmarks.")
-            else:
-                if fb[1] >= nb[1]:
-                    failures.append("INVALID_CAMERA_SETUP: Far wicket base must appear higher in image than near wicket base.")
-                near_h = abs(nb[1] - nt[1])
-                far_h = abs(fb[1] - ft[1])
-                if near_h <= far_h:
-                    failures.append(
-                        f"INVALID_CAMERA_SETUP: Near wicket height ({near_h:.1f}px) must exceed far wicket height ({far_h:.1f}px)."
-                    )
-
-        if camera_model is None:
-            failures.append("INVALID_CAMERA_SETUP: Camera calibration model missing.")
-            return False, failures[0], details
-
-        c_world = camera_model.optical_centre
-        if (
-            not np.isfinite(camera_model.fx)
-            or not np.isfinite(camera_model.fy)
-            or camera_model.fx <= 0.0
-            or camera_model.fy <= 0.0
-            or not np.all(np.isfinite(c_world))
-        ):
-            failures.append("INVALID_CAMERA_SETUP: Invalid or non-finite camera intrinsic/extrinsic parameters.")
-            return False, failures[0], details
-
-        setback_m = float(camera_model.camera_distance_behind_near_stumps_m)
-        cam_height_m = float(camera_model.camera_height_m)
-        details["setback_m"] = round(setback_m, 3)
-        details["camera_height_m"] = round(cam_height_m, 3)
-
-        if setback_m <= 0.0:
-            failures.append(
-                f"INVALID_CAMERA_SETUP: Camera must be behind near stumps (setback={setback_m:.2f}m <= 0m)."
-            )
-        else:
-            details["camera_behind_near_stumps"] = True
-
-        if require_setback_within_6m and (setback_m <= 0.0 or setback_m > 6.0):
-            failures.append(
-                f"INVALID_CAMERA_SETUP: Camera setback {setback_m:.2f}m is outside mandatory 0-6m range."
-            )
-        elif setback_m > 0.0:
-            details["setback_within_6m"] = True
-
-        if not (0.3 <= cam_height_m <= 5.0):
-            failures.append(
-                f"INVALID_CAMERA_SETUP: Camera height {cam_height_m:.2f}m is outside valid range [0.30, 5.00]m."
-            )
-
-        look_dir = camera_model.R.T @ np.array([0.0, 0.0, 1.0], dtype=np.float64)
-        if not np.all(np.isfinite(look_dir)) or look_dir[1] <= 0.3:
-            failures.append(
-                f"INVALID_CAMERA_SETUP: Camera optical axis is not directed down the pitch (Y={look_dir[1]:.2f} <= 0.30)."
-            )
-        else:
-            details["orientation_valid"] = True
-
-        if reprojection_report is None:
-            failures.append("INVALID_CAMERA_SETUP: Reprojection validation report missing.")
-        elif not reprojection_report.is_acceptable or reprojection_report.mean_error_px > self.max_reprojection_error_px:
-            failures.append(
-                f"INVALID_CAMERA_SETUP: Reprojection error {reprojection_report.mean_error_px:.2f}px exceeds {self.max_reprojection_error_px:.2f}px."
-            )
-        else:
-            details["reprojection_valid"] = True
-
-        if uncertainty_report is not None and not getattr(uncertainty_report, "is_well_constrained", True):
-            failures.append(
-                f"INVALID_CAMERA_SETUP: Calibration constraints ill-conditioned ({uncertainty_report.deficiency_report})."
-            )
-
-        details["failures"] = failures
-        is_valid = len(failures) == 0
-        details["is_valid"] = is_valid
-        return is_valid, (failures[0] if failures else None), details
+        """Validates combined Stage 1 (Stumps) + Stage 2 (DRS Line) calibration setup."""
+        combined_valid, err_msg, details, _, _ = self._run_two_stage_validation(
+            camera_model=camera_model,
+            reprojection_report=reprojection_report,
+            drs_line=drs_line,
+            image_points=image_points,
+            uncertainty_report=uncertainty_report,
+            require_behind_near_wicket=require_behind_near_wicket,
+            require_in_bounds=require_in_bounds,
+            near_confidence=near_confidence,
+            far_confidence=far_confidence,
+            pitch_status=pitch_status,
+        )
+        return combined_valid, err_msg, details
 
     def auto_calibrate_frame(
         self,
@@ -297,34 +281,48 @@ class CalibrationManager:
         """
         h, w = frame_bgr.shape[:2]
 
-        # 1. Automatic Stump Detection
+        # 1. Stage 1: Automatic Stump Detection
         stump_res = self.stump_detector.detect_frame(
             frame_bgr=frame_bgr,
             frame_index=frame_index
         )
 
         if not stump_res.near_wicket or not stump_res.far_wicket:
+            pts_partial: Dict[str, Optional[Tuple[float, float]]] = {
+                "near_base": stump_res.near_wicket.base_center if stump_res.near_wicket else None,
+                "near_top": stump_res.near_wicket.top_center if stump_res.near_wicket else None,
+                "far_base": stump_res.far_wicket.base_center if stump_res.far_wicket else None,
+                "far_top": stump_res.far_wicket.top_center if stump_res.far_wicket else None,
+            }
+            _, _, _, stumps_rep, drs_rep = self._run_two_stage_validation(
+                camera_model=None,
+                reprojection_report=None,
+                drs_line=None,
+                image_points=pts_partial,
+                near_confidence=float(stump_res.near_wicket.confidence) if stump_res.near_wicket else 0.0,
+                far_confidence=float(stump_res.far_wicket.confidence) if stump_res.far_wicket else 0.0,
+                pitch_status="UNAVAILABLE",
+            )
             return CalibrationResult(
                 success=False,
                 status="STUMP_DETECTION_FAILED",
-                method="Automatic Two-Stump DRS Calibration",
+                method="Two-Stage Stump + DRS Calibration",
                 message=f"STUMP_DETECTION_FAILED: {stump_res.message}",
-                drs_line=stump_res.drs_line,
+                drs_line=None,
+                pitch_status="UNAVAILABLE",
+                stumps_calibration_status="INVALID",
+                drs_line_calibration_status="INVALID",
+                combined_calibration_status="INVALID",
+                stumps_calibration_report=stumps_rep,
+                drs_line_calibration_report=drs_rep,
+                image_points=pts_partial,
                 warnings=["Both near and far wickets must be clearly visible to calibrate."]
             )
 
-        if not stump_res.drs_line or not stump_res.drs_line.is_valid:
-            notes = "; ".join(stump_res.drs_line.validation_notes) if stump_res.drs_line else "DRS line invalid"
-            return CalibrationResult(
-                success=False,
-                status="INVALID_CAMERA_SETUP",
-                method="Automatic Two-Stump DRS Calibration",
-                message=f"INVALID_CAMERA_SETUP: {notes}",
-                drs_line=stump_res.drs_line,
-                warnings=[notes]
-            )
+        near_conf = float(stump_res.near_wicket.confidence)
+        far_conf = float(stump_res.far_wicket.confidence)
 
-        # 2. Pitch Detection (Optional)
+        # 2. Pitch Detection (Optional supplementary ground-plane evidence)
         pitch_res = self.pitch_engine.detect_pitch(
             frame_bgr=frame_bgr,
             drs_line=stump_res.drs_line
@@ -343,11 +341,18 @@ class CalibrationManager:
         }
 
         pitch_corners = None
-        if pitch_res.is_detected and pitch_res.corners and pitch_res.corners.is_valid:
-            pitch_corners = pitch_res.corners
-            pts.update(pitch_corners.to_points_dict())
+        pitch_status = "UNAVAILABLE"
+        extra_warnings: List[str] = []
+        if pitch_res.is_detected:
+            if pitch_res.corners and pitch_res.corners.is_valid:
+                pitch_corners = pitch_res.corners
+                pts.update(pitch_corners.to_points_dict())
+                pitch_status = "VALID"
+            else:
+                pitch_status = "INVALID"
+                extra_warnings.append("Pitch detection failed geometric validation; ignored for calibration.")
 
-        # 4. Solve Calibration
+        # 4. Run Stage 1 (Stumps Pose & Setup) -> Stage 2 (DRS Line Validation)
         calib_res = self.solve_calibration(
             image_points=pts,
             image_width=w,
@@ -356,8 +361,48 @@ class CalibrationManager:
             pitch_corners=pitch_corners,
             initial_focal_length_px=initial_focal_length_px,
             video_hash=video_hash,
-            camera_id=camera_id
+            camera_id=camera_id,
+            near_confidence=near_conf,
+            far_confidence=far_conf,
+            pitch_status=pitch_status,
         )
+
+        # Graceful fallback: if 8-point calibration fails while using auto pitch corners,
+        # invalidate the pitch corners and retry Stage 1 + Stage 2 with 4-point stump geometry only.
+        if not calib_res.success and pitch_status == "VALID":
+            pitch_status = "INVALID"
+            pitch_corners = None
+            pts_stump_only: Dict[str, Optional[Tuple[float, float]]] = {
+                "near_base": stump_res.near_wicket.base_center,
+                "near_top": stump_res.near_wicket.top_center,
+                "far_base": stump_res.far_wicket.base_center,
+                "far_top": stump_res.far_wicket.top_center,
+                "pitch_left_near": None,
+                "pitch_right_near": None,
+                "pitch_left_far": None,
+                "pitch_right_far": None,
+            }
+            calib_res = self.solve_calibration(
+                image_points=pts_stump_only,
+                image_width=w,
+                image_height=h,
+                drs_line=stump_res.drs_line,
+                pitch_corners=None,
+                initial_focal_length_px=initial_focal_length_px,
+                video_hash=video_hash,
+                camera_id=camera_id,
+                near_confidence=near_conf,
+                far_confidence=far_conf,
+                pitch_status=pitch_status,
+            )
+            extra_warnings.append(
+                "Auto pitch calibration failed geometric/reprojection validation; "
+                "ignored pitch and fell back to wicket-based calibration."
+            )
+
+        calib_res.pitch_status = pitch_status
+        if extra_warnings:
+            calib_res.warnings = list(calib_res.warnings) + extra_warnings
 
         if calib_res.success:
             self._active_calibration = calib_res
@@ -375,35 +420,59 @@ class CalibrationManager:
         pitch_corners: Optional[PitchCorners] = None,
         initial_focal_length_px: Optional[float] = None,
         video_hash: Optional[str] = None,
-        camera_id: Optional[str] = None
+        camera_id: Optional[str] = None,
+        near_confidence: float = 1.0,
+        far_confidence: float = 1.0,
+        pitch_status: str = "UNAVAILABLE",
     ) -> CalibrationResult:
         """
-        Solves camera projection parameters from supplied image points.
-        Supports both:
-          - 4-point Stump + DRS Calibration (mandatory wickets)
-          - 8-point Stump + DRS + Pitch Calibration (when pitch corners are present)
+        Solves camera projection parameters and executes Two-Stage Validation.
         """
-        # Verify mandatory 4 stump points
         mandatory = ["near_base", "near_top", "far_base", "far_top"]
         for k in mandatory:
             if k not in image_points or image_points[k] is None:
                 return CalibrationResult(
                     success=False,
-                    status="CALIBRATION_INSUFFICIENT",
-                    method="Camera Calibration",
-                    message=f"Missing mandatory stump reference point '{k}'."
+                    status="STUMP_DETECTION_FAILED",
+                    method="Two-Stage Stump + DRS Calibration",
+                    message=f"STUMP_DETECTION_FAILED: Missing mandatory stump reference point '{k}'.",
+                    stumps_calibration_status="INVALID",
+                    drs_line_calibration_status="INVALID",
+                    combined_calibration_status="INVALID",
                 )
 
-        # Build or validate DRS line if not passed
-        if drs_line is None:
-            drs_line = DRSLineValidator.validate(
-                near_base=image_points["near_base"],
-                far_base=image_points["far_base"],
-                image_width=image_width,
-                image_height=image_height
+        # Stage 1 pre-check on stump landmark confidence & perspective before pose solve
+        nb = image_points["near_base"]
+        nt = image_points["near_top"]
+        fb = image_points["far_base"]
+        ft = image_points["far_top"]
+        if near_confidence < 0.15 or far_confidence < 0.15 or fb[1] >= nb[1] or abs(nb[1] - nt[1]) <= abs(fb[1] - ft[1]):
+            _, err_msg, _, stumps_rep, drs_rep = self._run_two_stage_validation(
+                camera_model=None,
+                reprojection_report=None,
+                drs_line=None,
+                image_points=image_points,
+                near_confidence=near_confidence,
+                far_confidence=far_confidence,
+                pitch_status=pitch_status,
+            )
+            return CalibrationResult(
+                success=False,
+                status="STUMP_DETECTION_FAILED" if "STUMP_DETECTION_FAILED" in (err_msg or "") else "INVALID_CAMERA_SETUP",
+                method="Two-Stage Stump + DRS Calibration",
+                message=err_msg or "INVALID_CAMERA_SETUP: Stage 1 Stumps Calibration failed.",
+                drs_line=None,
+                pitch_status=pitch_status,
+                stumps_calibration_status=stumps_rep.status,
+                drs_line_calibration_status=drs_rep.status,
+                combined_calibration_status="INVALID",
+                stumps_calibration_report=stumps_rep,
+                drs_line_calibration_report=drs_rep,
+                image_points=image_points,
+                video_hash=video_hash,
+                camera_id=camera_id,
             )
 
-        # Check if full 8 points are present
         has_8_points = all(
             k in image_points and image_points[k] is not None
             for k in CALIBRATION_POINT_KEYS
@@ -417,7 +486,10 @@ class CalibrationManager:
                 drs_line=drs_line,
                 pitch_corners=pitch_corners,
                 video_hash=video_hash,
-                camera_id=camera_id
+                camera_id=camera_id,
+                near_confidence=near_confidence,
+                far_confidence=far_confidence,
+                pitch_status="VALID" if pitch_status == "UNAVAILABLE" else pitch_status,
             )
         else:
             return self._solve_4point(
@@ -427,18 +499,81 @@ class CalibrationManager:
                 drs_line=drs_line,
                 initial_focal_length_px=initial_focal_length_px,
                 video_hash=video_hash,
-                camera_id=camera_id
+                camera_id=camera_id,
+                near_confidence=near_confidence,
+                far_confidence=far_confidence,
+                pitch_status=pitch_status,
             )
+
+    def _build_validated_result(
+        self,
+        method: str,
+        camera_model: CameraModel,
+        reproj_report: ReprojectionReport,
+        image_points: Dict[str, Optional[Tuple[float, float]]],
+        drs_line: Optional[DRSLine] = None,
+        pitch_corners: Optional[PitchCorners] = None,
+        uncertainty_report: Optional[Any] = None,
+        warnings: Optional[List[str]] = None,
+        video_hash: Optional[str] = None,
+        camera_id: Optional[str] = None,
+        near_confidence: float = 1.0,
+        far_confidence: float = 1.0,
+        pitch_status: str = "UNAVAILABLE",
+    ) -> CalibrationResult:
+        """Applies Stage 1 -> Stage 2 validation cleanly without solver duplication."""
+        is_cal_ok, setup_err, _, stumps_rep, drs_rep = self._run_two_stage_validation(
+            camera_model=camera_model,
+            reprojection_report=reproj_report,
+            drs_line=drs_line,
+            image_points=image_points,
+            uncertainty_report=uncertainty_report,
+            require_behind_near_wicket=True,
+            near_confidence=near_confidence,
+            far_confidence=far_confidence,
+            pitch_status=pitch_status,
+        )
+        effective_drs = drs_rep.drs_line if drs_rep.drs_line is not None else drs_line
+        c_world = camera_model.optical_centre
+        msg = (
+            f"{method} completed. Mean error: {reproj_report.mean_error_px:.2f}px. "
+            f"Camera height: {c_world[2]:.2f}m, Distance behind stumps: {-c_world[1]:.2f}m."
+            if is_cal_ok
+            else (setup_err or f"INVALID_CAMERA_SETUP: {method} validation failed.")
+        )
+        return CalibrationResult(
+            success=is_cal_ok,
+            status="AUTOMATIC_CALIBRATED" if is_cal_ok else ("STUMP_DETECTION_FAILED" if "STUMP_DETECTION_FAILED" in msg else "INVALID_CAMERA_SETUP"),
+            method=method,
+            message=msg,
+            camera_model=camera_model,
+            reprojection_report=reproj_report,
+            drs_line=effective_drs,
+            pitch_corners=pitch_corners,
+            pitch_status=pitch_status,
+            stumps_calibration_status=stumps_rep.status,
+            drs_line_calibration_status=drs_rep.status,
+            combined_calibration_status="VALID" if is_cal_ok else "INVALID",
+            stumps_calibration_report=stumps_rep,
+            drs_line_calibration_report=drs_rep,
+            image_points=image_points,
+            warnings=(warnings or []) if is_cal_ok else [msg],
+            video_hash=video_hash,
+            camera_id=camera_id,
+        )
 
     def _solve_4point(
         self,
         image_points: Dict[str, Tuple[float, float]],
         image_width: int,
         image_height: int,
-        drs_line: DRSLine,
+        drs_line: Optional[DRSLine] = None,
         initial_focal_length_px: Optional[float] = None,
         video_hash: Optional[str] = None,
-        camera_id: Optional[str] = None
+        camera_id: Optional[str] = None,
+        near_confidence: float = 1.0,
+        far_confidence: float = 1.0,
+        pitch_status: str = "UNAVAILABLE",
     ) -> CalibrationResult:
         """
         Solves camera calibration using the 4 non-coplanar stump landmarks:
@@ -486,8 +621,9 @@ class CalibrationManager:
                     if success:
                         R, _ = cv2.Rodrigues(rvec)
                         c_world = (-R.T @ tvec).flatten()
-                        # Camera must be behind near stumps (Y < 0.5) and elevated (Z > 0.3)
-                        if c_world[1] <= 0.5 and c_world[2] >= 0.3:
+                        pts_cam = R @ obj_pts.T + tvec
+                        # All stump landmarks must be in front of camera and camera elevated above ground
+                        if c_world[2] >= 0.3 and np.all(pts_cam[2] > 0.0):
                             proj, _ = cv2.projectPoints(obj_pts, rvec, tvec, K_cand, dist_zero)
                             err = float(np.mean(np.linalg.norm(proj.reshape((-1, 2)) - img_pts, axis=1)))
                             if err < best_err:
@@ -503,7 +639,7 @@ class CalibrationManager:
                 success=False,
                 status="INVALID_CAMERA_SETUP",
                 method="Stump + DRS Calibration",
-                message="INVALID_CAMERA_SETUP: Could not solve valid behind-stumps camera pose from stump landmarks.",
+                message="INVALID_CAMERA_SETUP: Could not solve valid camera pose from stump landmarks.",
                 drs_line=drs_line,
                 image_points=image_points,
                 video_hash=video_hash,
@@ -568,33 +704,18 @@ class CalibrationManager:
             "For highest lateral precision, activate pitch model or calibrate pitch corners."
         ]
 
-        c_world = camera_model.optical_centre
-        is_cal_ok, setup_err, _ = self.validate_camera_setup(
-            camera_model=camera_model,
-            reprojection_report=reproj_report,
-            drs_line=drs_line,
-            image_points=image_points,
-            require_setback_within_6m=True,
-        )
-        msg = (
-            f"Stump + DRS calibration completed. Mean error: {mean_err:.2f}px. "
-            f"Camera height: {c_world[2]:.2f}m, Distance behind stumps: {-c_world[1]:.2f}m."
-            if is_cal_ok
-            else (setup_err or "INVALID_CAMERA_SETUP: Calibration validation failed.")
-        )
-
-        return CalibrationResult(
-            success=is_cal_ok,
-            status="AUTOMATIC_CALIBRATED" if is_cal_ok else "INVALID_CAMERA_SETUP",
+        return self._build_validated_result(
             method="Stump + DRS Calibration",
-            message=msg,
             camera_model=camera_model,
-            reprojection_report=reproj_report,
-            drs_line=drs_line,
+            reproj_report=reproj_report,
             image_points=image_points,
-            warnings=warnings if is_cal_ok else [msg],
+            drs_line=drs_line,
+            warnings=warnings,
             video_hash=video_hash,
-            camera_id=camera_id
+            camera_id=camera_id,
+            near_confidence=near_confidence,
+            far_confidence=far_confidence,
+            pitch_status=pitch_status,
         )
 
     def _solve_8point(
@@ -602,10 +723,13 @@ class CalibrationManager:
         image_points: Dict[str, Tuple[float, float]],
         image_width: int,
         image_height: int,
-        drs_line: DRSLine,
+        drs_line: Optional[DRSLine] = None,
         pitch_corners: Optional[PitchCorners] = None,
         video_hash: Optional[str] = None,
-        camera_id: Optional[str] = None
+        camera_id: Optional[str] = None,
+        near_confidence: float = 1.0,
+        far_confidence: float = 1.0,
+        pitch_status: str = "VALID",
     ) -> CalibrationResult:
         """
         Solves camera calibration using all 8 cricket landmarks via CameraCalibrator.
@@ -621,34 +745,20 @@ class CalibrationManager:
             camera_model, reproj_report, uncertainty_report = calibrator.calibrate(
                 image_points, return_uncertainty=True
             )
-            c_world = camera_model.optical_centre
-            is_cal_ok, setup_err, _ = self.validate_camera_setup(
-                camera_model=camera_model,
-                reprojection_report=reproj_report,
-                drs_line=drs_line,
-                image_points=image_points,
-                uncertainty_report=uncertainty_report,
-                require_setback_within_6m=True,
-            )
-            msg = (
-                f"Full 8-point DRS + Pitch calibration completed. Mean error: {reproj_report.mean_error_px:.2f}px. "
-                f"Camera height: {c_world[2]:.2f}m, Distance behind stumps: {-c_world[1]:.2f}m."
-                if is_cal_ok
-                else (setup_err or "INVALID_CAMERA_SETUP: 8-point calibration validation failed.")
-            )
-            return CalibrationResult(
-                success=is_cal_ok,
-                status="AUTOMATIC_CALIBRATED" if is_cal_ok else "INVALID_CAMERA_SETUP",
+            return self._build_validated_result(
                 method="Stump + DRS + Pitch Calibration",
-                message=msg,
                 camera_model=camera_model,
-                reprojection_report=reproj_report,
+                reproj_report=reproj_report,
+                image_points=image_points,
                 drs_line=drs_line,
                 pitch_corners=pitch_corners,
-                image_points=image_points,
-                warnings=[] if is_cal_ok else [msg],
+                uncertainty_report=uncertainty_report,
+                warnings=[],
                 video_hash=video_hash,
-                camera_id=camera_id
+                camera_id=camera_id,
+                near_confidence=near_confidence,
+                far_confidence=far_confidence,
+                pitch_status=pitch_status,
             )
         except Exception as e:
             logger.error(f"8-point calibration failed: {e}")

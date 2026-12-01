@@ -117,20 +117,30 @@ def _to_h264(source: str) -> str:
     return target
 
 
-def _run_pipeline(video_path: str, output_dir: str) -> Dict[str, Any]:
+def _run_pipeline(video_path: str, output_dir: str, public_links: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     try:
         from cricket_ball_speed.main import CricketSpeedPipeline
     except ImportError:
         from main import CricketSpeedPipeline
 
     pipeline = CricketSpeedPipeline(config_dir=CBS_CONFIG_DIR)
-    return pipeline.process_delivery(
+    res = pipeline.process_delivery(
         video_path=video_path,
         headless=True,
         output_dir=output_dir,
         generate_videos=True,
-        generate_diagnostic=False,
+        generate_diagnostic=True,
     )
+    if public_links and res.get("json_report") and os.path.isfile(res["json_report"]):
+        try:
+            with open(res["json_report"], "r", encoding="utf-8") as f:
+                rpt = json.load(f)
+            rpt.setdefault("extra_info", {})["video_urls"] = public_links
+            with open(res["json_report"], "w", encoding="utf-8") as f:
+                json.dump(rpt, f, indent=2)
+        except Exception as exc:
+            logger.debug("Could not attach video links to JSON report: %s", exc)
+    return res
 
 
 def _process(request_id: str) -> None:
@@ -146,17 +156,44 @@ def _process(request_id: str) -> None:
     _save_job(job)
 
     try:
-        output_dir = os.path.join(RESULTS_DIR, job["player_id"], request_id)
-        res = _run_pipeline(job["input_path"], output_dir)
+        player_root = os.path.join(RESULTS_DIR, job["player_id"], request_id)
+        out_vid_dir = os.path.join(player_root, "output_video")
+        json_dir = os.path.join(player_root, "json_report")
+        diag_dir = os.path.join(player_root, "diagnostic_video")
+        for d in (out_vid_dir, json_dir, diag_dir):
+            os.makedirs(d, exist_ok=True)
+
+        res = _run_pipeline(job["input_path"], player_root)
 
         is_measured = (res.get("status") == "MEASURED")
+        c1_c2_measured = (res.get("c1_c2_speed_status") == "MEASURED") or is_measured
         release = _number(res.get("release_speed_kmh")) if is_measured else None
-        c1_c2_val = _number(res.get("c1_c2_speed_kmh")) if is_measured else None
+        c1_c2_val = _number(res.get("c1_c2_speed_kmh")) if c1_c2_measured else None
         output_path = res.get("final_video")
         if output_path and os.path.isfile(output_path):
             output_path = _to_h264(output_path)
+            staged_out = os.path.join(out_vid_dir, os.path.basename(output_path))
+            if os.path.abspath(output_path) != os.path.abspath(staged_out):
+                shutil.move(output_path, staged_out)
+                output_path = staged_out
         else:
             output_path = None
+
+        json_path = res.get("json_report")
+        if json_path and os.path.isfile(json_path):
+            staged_json = os.path.join(json_dir, os.path.basename(json_path))
+            if os.path.abspath(json_path) != os.path.abspath(staged_json):
+                shutil.move(json_path, staged_json)
+                json_path = staged_json
+
+        diag_path = res.get("diagnostic_video")
+        if diag_path and os.path.isfile(diag_path):
+            staged_diag = os.path.join(diag_dir, os.path.basename(diag_path))
+            if os.path.abspath(diag_path) != os.path.abspath(staged_diag):
+                shutil.move(diag_path, staged_diag)
+                diag_path = staged_diag
+        else:
+            diag_path = None
 
         job.update(
             status="COMPLETED",
@@ -166,9 +203,14 @@ def _process(request_id: str) -> None:
                 "c1_c2_kmh": c1_c2_val,
             },
             speed_type="MEASURED" if (is_measured and release) else "NOT_MEASURED",
+            model_availability=res.get("model_availability"),
+            calibration_validity=res.get("calibration_validity"),
+            measurement_validity=res.get("measurement_validity"),
             quality_score=res.get("qc_score"),
             message=None if (is_measured and release) else (res.get("rejection_reason") or "NOT_MEASURED: Speed could not be measured."),
             output_path=output_path,
+            json_report_path=json_path,
+            diagnostic_path=diag_path,
         )
     except Exception:
         logger.exception("App analysis %s failed", request_id)
@@ -288,7 +330,12 @@ def result(request_id: str, request: Request, x_api_key: Optional[str] = Header(
         "success": True,
         **base,
         "speed": job.get("speed"),
+        "speed_kmh": (job.get("speed") or {}).get("release_kmh"),
         "speed_type": job.get("speed_type"),
+        "rejection_reason": None if job.get("speed_type") == "MEASURED" else job.get("message"),
+        "model_availability": job.get("model_availability"),
+        "calibration_validity": job.get("calibration_validity"),
+        "measurement_validity": job.get("measurement_validity"),
         "quality_score": job.get("quality_score"),
         "message": job.get("message"),
         "input_video_url": f"{video_url}?type=input",
@@ -301,8 +348,8 @@ def video_file(request_id: str, type: str = "output", x_api_key: Optional[str] =
     denied = _check_key(x_api_key)
     if denied:
         return denied
-    if type not in ("input", "output"):
-        return _error(400, "type must be 'input' or 'output'.")
+    if type not in ("input", "output", "diagnostic"):
+        return _error(400, "type must be 'input', 'output', or 'diagnostic'.")
     job = _load_job(request_id)
     path = job.get(f"{type}_path") if job else None
     if not path or not os.path.isfile(path):
