@@ -1,6 +1,6 @@
 """
 Live Camera Service for Zoota Cricket Vision.
-Manages live camera capture, device discovery, optical flow stability monitoring,
+Manages live camera capture, device discovery,
 automatic stump detection, 20.12m DRS line generation, ball tracking, and real-time speed calculation.
 """
 
@@ -26,7 +26,7 @@ logger = logging.getLogger("ZootaDRS.LiveService")
 class LiveCameraService:
     """
     Manages live camera streams, real-time stump detection,
-    DRS line overlays, camera movement detection, and bowling speed tracking.
+    DRS line overlays, and bowling speed tracking.
     """
 
     def __init__(self, engine: Optional[DRSCalibrationEngine] = None):
@@ -45,11 +45,6 @@ class LiveCameraService:
         self.is_calibrated: bool = False
         self.calibration_confidence: float = 0.0
         self.calibration_version: str = "2.0.0"
-
-        # Stability & Motion monitoring
-        self._prev_gray: Optional[np.ndarray] = None
-        self.camera_drift_px: float = 0.0
-        self.is_camera_stable: bool = True
 
         # Ball tracking and speed state
         self.ball_kalman: Optional[Kalman2D] = None
@@ -131,7 +126,6 @@ class LiveCameraService:
             if self.cap is not None:
                 self.cap.release()
                 self.cap = None
-            self._prev_gray = None
             logger.info("Live camera stopped.")
 
     def read_frame(self) -> Tuple[bool, Optional[np.ndarray]]:
@@ -144,42 +138,14 @@ class LiveCameraService:
     def process_live_frame(self, frame_bgr: np.ndarray) -> Dict[str, Any]:
         """
         Executes full live pipeline on a single frame:
-          1. Camera stability / drift detection via optical flow.
-          2. Automatic stump detection & DRS line construction.
-          3. Optional pitch boundary verification.
-          4. Live ball tracking & speed estimation when calibrated.
+          1. Automatic stump detection & DRS line construction.
+          2. Optional pitch boundary verification.
+          3. Live ball tracking & speed estimation when calibrated.
         """
         h, w = frame_bgr.shape[:2]
         now = time.time()
 
-        # 1. Optical flow stability check
-        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-        if self._prev_gray is not None and self._prev_gray.shape == gray.shape:
-            # Sub-sample points in corner areas away from pitch action
-            pts_prev = np.array([
-                [w * 0.1, h * 0.1], [w * 0.9, h * 0.1],
-                [w * 0.1, h * 0.9], [w * 0.9, h * 0.9]
-            ], dtype=np.float32).reshape(-1, 1, 2)
-
-            pts_curr, status, _ = cv2.calcOpticalFlowPyrLK(
-                self._prev_gray, gray, pts_prev, None,
-                winSize=(15, 15), maxLevel=2
-            )
-            if status is not None and np.sum(status) >= 2:
-                valid_idx = np.where(status.flatten() == 1)[0]
-                disp = np.linalg.norm(pts_curr[valid_idx] - pts_prev[valid_idx], axis=2)
-                self.camera_drift_px = float(np.mean(disp))
-                # Threshold for camera shake/movement
-                if self.camera_drift_px > 6.0:
-                    self.is_camera_stable = False
-                    if self.is_calibrated:
-                        self.is_calibrated = False
-                        logger.warning(f"Live camera moved (drift: {self.camera_drift_px:.1f}px). Invalidation triggered.")
-                else:
-                    self.is_camera_stable = True
-        self._prev_gray = gray
-
-        # 2. Stump detection & DRS Line
+        # 1. Stump detection & DRS Line
         det_res = self.engine.detect_frame(frame_bgr, frame_index=0)
         self.active_drs_line = det_res.drs_line
 
@@ -222,10 +188,8 @@ class LiveCameraService:
                         "rejection_reason": calib_dict.get("message", "INVALID_CAMERA_SETUP"),
                     }
 
-        # 4. Construct response telemetry
+        # Construct response telemetry (no camera movement rejection)
         calib_status_str = "VALID" if self.is_calibrated else ("INVALID_CAMERA_SETUP" if self.active_drs_line else "STUMP_DETECTION_FAILED")
-        if not self.is_camera_stable:
-            calib_status_str = "INVALIDATED_MOVEMENT"
 
         is_measured = (self.measurement_status == "MEASURED") and (self.release_speed_kmh is not None)
 
@@ -237,8 +201,6 @@ class LiveCameraService:
                 "is_running": self.is_running,
                 "device_index": self.camera_index,
                 "fps": round(self.fps, 1),
-                "is_stable": self.is_camera_stable,
-                "drift_px": round(self.camera_drift_px, 2)
             },
             "detection": det_res.to_dict(),
             "calibration_status": {

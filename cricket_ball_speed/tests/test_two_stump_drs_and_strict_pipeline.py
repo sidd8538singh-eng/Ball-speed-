@@ -436,6 +436,48 @@ class TestTwoStumpDRSAndStrictPipeline(unittest.TestCase):
         )
         self.assertTrue(os.path.isfile(out_vid))
 
+    def test_11_camera_movement_does_not_reject_delivery(self):
+        """End-to-end: synthetic camera shake/shift never rejects calibration or ball speed."""
+        vid_shaky = os.path.join(self.tmp_dir.name, "shaky_delivery.mp4")
+        width, height, fps, num_frames = 1280, 720, 60.0, 20
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        writer = cv2.VideoWriter(vid_shaky, fourcc, fps, (width, height))
+        base = np.full((height, width, 3), 30, dtype=np.uint8)
+        for x, y in [(120, 120), (width - 120, 120), (120, height - 120), (width - 120, height - 120)]:
+            cv2.circle(base, (x, y), 12, (200, 200, 200), -1)
+            cv2.rectangle(base, (x - 24, y - 24), (x + 24, y + 24), (160, 160, 160), 2)
+        for i in range(num_frames):
+            dx = float(((i % 5) - 2) * 20)
+            dy = float((((i + 2) % 5) - 2) * 14)
+            M = np.float32([[1, 0, dx], [0, 1, dy]])
+            writer.write(cv2.warpAffine(base, M, (width, height)))
+        writer.release()
+
+        calib_payload = make_custom_calib_payload(self.cam)
+        ball_det = build_injected_ball_detector(self.cam, num_frames=num_frames, fps=fps)
+        out_dir = os.path.join(self.tmp_dir.name, "shaky_out")
+        pipeline = CricketSpeedPipeline(config_dir=self.config_dir)
+        out = pipeline.process_delivery(
+            video_path=vid_shaky,
+            custom_calibration_data=calib_payload,
+            output_dir=out_dir,
+            generate_videos=False,
+            ball_detector=ball_det,
+        )
+
+        self.assertEqual(out["calibration_status"], "VALID")
+        self.assertEqual(out["status"], "MEASURED")
+        self.assertTrue(out["is_measured"])
+        self.assertIsNone(out["rejection_reason"])
+        expected_kmh = float(np.linalg.norm((0.15, 38.0, -1.5)) * 3.6)
+        self.assertAlmostEqual(out["release_speed_kmh"], expected_kmh, delta=3.5)
+
+        with open(out["json_report"], "r", encoding="utf-8") as f:
+            jdata = json.load(f)
+        self.assertEqual(jdata["quality_control"]["status"], "MEASURED")
+        self.assertNotIn("camera_stability", jdata["quality_control"]["audit_checks"])
+        self.assertNotIn("camera_stability", jdata["quality_control"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,7 +13,6 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from video.metadata import VideoMetadata, compute_file_hash, extract_video_metadata
 from video.timestamp_manager import TimestampManager
-from video.camera_stability import CameraStabilityAnalyzer
 from video.frame_decoder import FrameDecoder
 from video.video_loader import VideoLoader
 
@@ -73,34 +72,29 @@ class TestVideo(unittest.TestCase):
         dt = tm.get_delta_time(0, 2)
         self.assertAlmostEqual(dt, 0.01666, places=3)
 
-    def test_camera_stability_analyzer_stationary_vs_jitter(self):
-        """Tests optical flow detection of stationary background vs camera displacement."""
-        analyzer_stable = CameraStabilityAnalyzer(max_displacement_px=3.5, sample_stride=1)
-        analyzer_shaky = CameraStabilityAnalyzer(max_displacement_px=3.5, sample_stride=1)
+    def test_video_loader_decodes_jittery_frames_without_rejection(self):
+        """Tests that camera movement/jitter across frames is decoded without rejection."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            vid_path = os.path.join(tmp_dir, "shaky_test.mp4")
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            out = cv2.VideoWriter(vid_path, fourcc, 60.0, (640, 480))
+            base = np.zeros((480, 640, 3), dtype=np.uint8)
+            for x in range(50, 600, 60):
+                for y in range(50, 440, 60):
+                    cv2.circle(base, (x, y), 5, (255, 255, 255), -1)
+            for idx in range(20):
+                dx = (idx % 3 - 1) * 18.0
+                dy = ((idx + 1) % 3 - 1) * 14.0
+                M_shake = np.float32([[1, 0, dx], [0, 1, dy]])
+                out.write(cv2.warpAffine(base, M_shake, (640, 480)))
+            out.release()
 
-        # Create stationary frame
-        frame1 = np.zeros((480, 640, 3), dtype=np.uint8)
-        # Add rich corners
-        for x in range(50, 600, 60):
-            for y in range(50, 440, 60):
-                cv2.circle(frame1, (x, y), 5, (255, 255, 255), -1)
-
-        # Process frame 0
-        analyzer_stable.process_frame(0, frame1)
-        analyzer_shaky.process_frame(0, frame1)
-
-        # Frame 1: Identical stationary frame
-        stable, disp_stable = analyzer_stable.process_frame(1, frame1)
-        self.assertTrue(stable)
-        self.assertLess(disp_stable, 1.0)
-
-        # Frame 2: Shaken frame (displaced by 10 pixels)
-        M_shake = np.float32([[1, 0, 10], [0, 1, 8]])
-        frame_shaken = cv2.warpAffine(frame1, M_shake, (640, 480))
-        shaky, disp_shaky = analyzer_shaky.process_frame(1, frame_shaken)
-
-        self.assertFalse(shaky)
-        self.assertGreater(disp_shaky, 3.5)
+            loader = VideoLoader(vid_path, min_fps=59.0)
+            self.assertFalse(hasattr(loader, "stability_analyzer"))
+            self.assertFalse(hasattr(loader, "get_stability_report"))
+            frames = list(loader.iter_frames())
+            self.assertEqual(len(frames), 20)
+            loader.close()
 
     def test_video_loader_and_metadata(self):
         """Tests complete VideoLoader, metadata extraction, and frame decoder on synthetic video."""
@@ -119,10 +113,6 @@ class TestVideo(unittest.TestCase):
             self.assertEqual(len(frames), 20)
             self.assertEqual(frames[0][0], 0)
             self.assertEqual(frames[-1][0], 19)
-
-            # Stability report
-            rep = loader.get_stability_report()
-            self.assertTrue(rep["is_stable"])
 
             loader.close()
 

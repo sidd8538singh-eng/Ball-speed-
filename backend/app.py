@@ -248,8 +248,6 @@ def get_camera_status():
         "height": live_service.height,
         "fps": live_service.fps,
         "is_calibrated": live_service.is_calibrated,
-        "is_stable": live_service.is_camera_stable,
-        "drift_px": live_service.camera_drift_px
     }
 
 

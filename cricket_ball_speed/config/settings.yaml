@@ -15,10 +15,6 @@ system:
 video:
   min_fps: 59.0               # Minimum acceptable framerate
   target_fps: 120.0           # Ideal broadcast framerate
-  check_camera_stability: true
-  max_camera_displacement_px: 3.5  # Max frame-to-frame pixel drift
-  optical_flow_points: 150    # Corner features tracked for stability
-  optical_flow_sample_stride: 5 # Evaluate stability every N frames
   max_frame_gap_interpolate: 3 # Max missing frames to interpolate in Kalman
 
 tracking:

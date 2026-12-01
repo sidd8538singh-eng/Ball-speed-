@@ -236,8 +236,6 @@ class CricketSpeedPipeline:
             video_path=video_path,
             min_fps=video_cfg.get("min_fps", 59.0),
             target_fps=video_cfg.get("target_fps", 120.0),
-            check_stability=video_cfg.get("check_camera_stability", True),
-            max_displacement_px=video_cfg.get("max_camera_displacement_px", 3.5),
         )
         metadata = loader.metadata
         self.logger.info(
@@ -637,7 +635,6 @@ class CricketSpeedPipeline:
                     self.logger.warning(f"Frame {frame_idx} processing error: {exc}")
                     processing_stats["processing_failures"] += 1
         finally:
-            stability_rep = loader.get_stability_report()
             loader.close()
 
         total_pass_sec = max(1e-4, time.perf_counter() - t_pass_start)
@@ -668,11 +665,6 @@ class CricketSpeedPipeline:
             processing_stats["processing_failures"] += (metadata.total_frames - processing_stats["decoded_frames"])
         elif processing_stats["decoded_frames"] > processing_stats["total_frames"]:
             processing_stats["total_frames"] = processing_stats["decoded_frames"]
-
-        # Check camera stability (report captured before loader.close() in finally block)
-        is_camera_stable = stability_rep.get("is_stable", True)
-        if not is_camera_stable:
-            self.logger.warning(f"Camera instability flagged! Max drift: {stability_rep.get('max_drift_px')}px")
 
         # 5. Extract Verified Real Ball Observations (Strict: NO Predicted Points, NO Bowler Dependency)
         real_tracked = pred_mgr.get_primary_real_detected_points()
@@ -743,7 +735,6 @@ class CricketSpeedPipeline:
 
         qc_result = qc_pipeline.audit(
             video_fps=metadata.fps,
-            is_camera_stable=is_camera_stable,
             reprojection_report=reproj_report,
             num_ball_detections=len(real_obs),
             release_event=release_event,
@@ -756,7 +747,6 @@ class CricketSpeedPipeline:
             mean_observation_quality=mean_obs_quality,
             camera_setup_valid=camera_setup_valid,
             setup_rejection_reason=setup_rejection_reason,
-            stumps_drift_detected=track_mgr.stumps_tracker.drift_detected,
         )
 
         # Ensure C1-C2 result exists for independent evaluation if trajectory fit succeeded
@@ -778,7 +768,6 @@ class CricketSpeedPipeline:
 
         c1_c2_measured, c1_c2_rejection_reason = qc_pipeline.audit_c1_c2(
             video_fps=metadata.fps,
-            is_camera_stable=is_camera_stable,
             reprojection_report=reproj_report,
             num_ball_detections=len(real_obs),
             trajectory_result=trajectory_result,
@@ -789,7 +778,6 @@ class CricketSpeedPipeline:
             mean_observation_quality=mean_obs_quality,
             camera_setup_valid=camera_setup_valid,
             setup_rejection_reason=setup_rejection_reason,
-            stumps_drift_detected=track_mgr.stumps_tracker.drift_detected,
         )
 
         # Enforce strict NOT_MEASURED independently per speed metric

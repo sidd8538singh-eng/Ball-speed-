@@ -221,7 +221,7 @@ class TestOutputSubsystem(unittest.TestCase):
         qc_dict = {
             "status": "MEASURED", "quality_score": 96.0, "is_measured": True,
             "rejection_reason": None,
-            "audit_checks": {"camera_stability": True, "physical_plausibility": True}
+            "audit_checks": {"calibration_valid": True, "physical_plausibility": True}
         }
         pts_3d = [
             {"frame_index": 20, "timestamp_sec": 0.1667, "position_xyz": [-0.05, 0.55, 2.18]},

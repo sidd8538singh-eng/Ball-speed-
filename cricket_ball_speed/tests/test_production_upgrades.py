@@ -110,7 +110,6 @@ class TestProductionUpgrades(unittest.TestCase):
         good = DeliveryValidationSession(
             calibration_valid=True,
             both_wickets_visible=True,
-            camera_stable=True,
             timestamps_valid=True,
             ball_detection_started=True,
             ball_detection_completed=True,

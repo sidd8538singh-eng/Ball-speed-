@@ -68,11 +68,10 @@ class TestValidationSubsystem(unittest.TestCase):
             is_valid=True, status="MEASURED"
         )
 
-    def test_all_10_gates_pass(self):
-        """Verifies delivery passing all 10 gates returns MEASURED with high quality score."""
+    def test_all_9_gates_pass(self):
+        """Verifies delivery passing all 9 verification gates returns MEASURED with high quality score."""
         res = self.qc.audit(
             video_fps=120.0,
-            is_camera_stable=True,
             reprojection_report=self.reproj_pass,
             num_ball_detections=12,
             release_event=self.release_pass,
@@ -89,24 +88,21 @@ class TestValidationSubsystem(unittest.TestCase):
         self.assertIsNone(res.rejection_reason)
         self.assertEqual(len(res.all_failures), 0)
         self.assertGreaterEqual(res.quality_score, 90.0)
-        self.assertEqual(len(res.audit_checks), 10)
+        self.assertEqual(len(res.audit_checks), 9)
+        self.assertNotIn("camera_stability", res.audit_checks)
         self.assertTrue(all(res.audit_checks.values()))
 
-    def test_gate1_camera_stability_rejection(self):
-        """Gate 1: Excessive camera shake/vibration returns NOT_MEASURED."""
-        res = self.qc.audit(
-            video_fps=120.0,
-            is_camera_stable=False,  # UNSTABLE
-            reprojection_report=self.reproj_pass,
-            num_ball_detections=12,
-            release_event=self.release_pass,
-            trajectory_result=self.traj_pass,
-            release_speed_result=self.speed_pass
-        )
-        self.assertFalse(res.is_measured)
-        self.assertEqual(res.status, "NOT_MEASURED")
-        self.assertIn("CAMERA_UNSTABLE", res.rejection_reason)
-        self.assertFalse(res.audit_checks["camera_stability"])
+    def test_camera_stability_removed(self):
+        """Verifies camera stability gating and CAMERA_UNSTABLE are completely removed."""
+        import inspect
+        sig = inspect.signature(self.qc.audit)
+        self.assertNotIn("is_camera_stable", sig.parameters)
+        self.assertNotIn("stumps_drift_detected", sig.parameters)
+        c1c2_sig = inspect.signature(self.qc.audit_c1_c2)
+        self.assertNotIn("is_camera_stable", c1c2_sig.parameters)
+        self.assertNotIn("stumps_drift_detected", c1c2_sig.parameters)
+        self.assertNotIn("CAMERA_UNSTABLE", RejectionReason.__members__)
+        self.assertNotIn("CAMERA_STABILITY_UNCERTAIN", RejectionReason.__members__)
 
     def test_gate2_calibration_rejection(self):
         """Gate 2: Invalid or missing camera calibration returns NOT_MEASURED."""
@@ -121,7 +117,6 @@ class TestValidationSubsystem(unittest.TestCase):
         )
         res = self.qc.audit(
             video_fps=120.0,
-            is_camera_stable=True,
             reprojection_report=self.reproj_pass,
             num_ball_detections=12,
             release_event=self.release_pass,
@@ -141,7 +136,6 @@ class TestValidationSubsystem(unittest.TestCase):
         )
         res = self.qc.audit(
             video_fps=120.0,
-            is_camera_stable=True,
             reprojection_report=bad_reproj,
             num_ball_detections=12,
             release_event=self.release_pass,
@@ -157,7 +151,6 @@ class TestValidationSubsystem(unittest.TestCase):
         # Case A: Too few detections (2 < 5)
         res_few = self.qc.audit(
             video_fps=120.0,
-            is_camera_stable=True,
             reprojection_report=self.reproj_pass,
             num_ball_detections=2,  # < 5
             release_event=self.release_pass,
@@ -170,7 +163,6 @@ class TestValidationSubsystem(unittest.TestCase):
         # Case B: Long prediction gap (5 > 3)
         res_gap = self.qc.audit(
             video_fps=120.0,
-            is_camera_stable=True,
             reprojection_report=self.reproj_pass,
             num_ball_detections=10,
             release_event=self.release_pass,
@@ -192,7 +184,6 @@ class TestValidationSubsystem(unittest.TestCase):
         )
         res = self.qc.audit(
             video_fps=120.0,
-            is_camera_stable=True,
             reprojection_report=self.reproj_pass,
             num_ball_detections=12,
             release_event=low_conf_ev,
@@ -211,7 +202,6 @@ class TestValidationSubsystem(unittest.TestCase):
         )
         res_z = self.qc.audit(
             video_fps=120.0,
-            is_camera_stable=True,
             reprojection_report=self.reproj_pass,
             num_ball_detections=12,
             release_event=self.release_pass,
@@ -231,7 +221,6 @@ class TestValidationSubsystem(unittest.TestCase):
         )
         res = self.qc.audit(
             video_fps=120.0,
-            is_camera_stable=True,
             reprojection_report=self.reproj_pass,
             num_ball_detections=12,
             release_event=self.release_pass,
@@ -251,7 +240,6 @@ class TestValidationSubsystem(unittest.TestCase):
         )
         res = self.qc.audit(
             video_fps=120.0,
-            is_camera_stable=True,
             reprojection_report=self.reproj_pass,
             num_ball_detections=12,
             release_event=self.release_pass,
@@ -266,7 +254,6 @@ class TestValidationSubsystem(unittest.TestCase):
         # 30 fps video (minimum required is 59 fps for fast bowling resolution)
         res_fps = self.qc.audit(
             video_fps=30.0,  # < 59.0
-            is_camera_stable=True,
             reprojection_report=self.reproj_pass,
             num_ball_detections=12,
             release_event=self.release_pass,
@@ -279,7 +266,6 @@ class TestValidationSubsystem(unittest.TestCase):
         # Corrupt timestamps (dt <= 0 or dropped frames)
         res_ts = self.qc.audit(
             video_fps=120.0,
-            is_camera_stable=True,
             reprojection_report=self.reproj_pass,
             num_ball_detections=12,
             release_event=self.release_pass,
@@ -300,7 +286,6 @@ class TestValidationSubsystem(unittest.TestCase):
         )
         res = self.qc.audit(
             video_fps=120.0,
-            is_camera_stable=True,
             reprojection_report=self.reproj_pass,
             num_ball_detections=12,
             release_event=self.release_pass,
@@ -321,7 +306,6 @@ class TestValidationSubsystem(unittest.TestCase):
         )
         res_spd = self.qc.audit(
             video_fps=120.0,
-            is_camera_stable=True,
             reprojection_report=self.reproj_pass,
             num_ball_detections=12,
             release_event=self.release_pass,
@@ -340,7 +324,6 @@ class TestValidationSubsystem(unittest.TestCase):
         )
         res_aero = self.qc.audit(
             video_fps=120.0,
-            is_camera_stable=True,
             reprojection_report=self.reproj_pass,
             num_ball_detections=12,
             release_event=self.release_pass,
@@ -379,7 +362,7 @@ class TestValidationSubsystem(unittest.TestCase):
         validator.add_comparison("d2.mp4", 140.5, 141.0, is_measured=True, c1_c2_speed_kmh=138.5)
         validator.add_comparison("d3.mp4", 128.8, 127.0, is_measured=True, c1_c2_speed_kmh=126.0)
         validator.add_comparison("d4.mp4", 131.0, 134.5, is_measured=True, c1_c2_speed_kmh=129.0)
-        validator.add_comparison("d5.mp4", None, 130.0, is_measured=False, rejection_reason="CAMERA_UNSTABLE")
+        validator.add_comparison("d5.mp4", None, 130.0, is_measured=False, rejection_reason="INSUFFICIENT_BALL_DETECTIONS")
 
         summary = validator.compute_summary()
 
@@ -410,7 +393,7 @@ class TestValidationSubsystem(unittest.TestCase):
         self.assertIn("Radar Ground Truth Benchmark Report", md)
         self.assertIn("1.70 km/h", md)
         self.assertIn("d1.mp4", md)
-        self.assertIn("CAMERA_UNSTABLE", md)
+        self.assertIn("INSUFFICIENT_BALL_DETECTIONS", md)
 
     def test_benchmark_plots_generation(self):
         """Verifies that BenchmarkPlotGenerator renders and saves a valid PNG image file."""
@@ -418,7 +401,7 @@ class TestValidationSubsystem(unittest.TestCase):
         validator.add_comparison("d1.mp4", 136.0, 135.0, is_measured=True)
         validator.add_comparison("d2.mp4", 140.5, 141.0, is_measured=True)
         validator.add_comparison("d3.mp4", 128.8, 127.0, is_measured=True)
-        validator.add_comparison("d4.mp4", None, 130.0, is_measured=False, rejection_reason="CAMERA_UNSTABLE")
+        validator.add_comparison("d4.mp4", None, 130.0, is_measured=False, rejection_reason="INSUFFICIENT_BALL_DETECTIONS")
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             out_img = os.path.join(tmp_dir, "benchmark_dashboard.png")

@@ -1,18 +1,17 @@
 """
 Quality Control: Master Quality Assurance Engine for Cricket Bowling Speed.
-Audits every delivery against 10 strict scientific verification gates.
+Audits every delivery against 9 strict scientific verification gates.
 
-THE 10 SCIENTIFIC VERIFICATION GATES:
-1. Camera Stability Validation: Optical flow verification of zero camera pan/tilt/zoom jitter.
-2. Calibration Validation: Perspective geometry, vanishing line consistency, valid intrinsics/extrinsics.
-3. Reprojection Validation: Mean and maximum landmark reprojection error within tolerance.
-4. Ball Observation Quality: Detection count, temporal continuity, and circularity/confidence quality.
-5. Release Confidence: Bowler hand localization and kinematic separation confidence.
-6. Depth Reconstruction Uncertainty: Condition number of ray-depth system and depth variance bounds.
-7. Trajectory Fitting Residual: Convergence of 3D ballistic optimization and pixel residual RMSE.
-8. Timestamp Validity: Strictly monotonic timestamps, positive delta time, and sufficient frame rate.
-9. Speed Uncertainty: Formal 1-sigma covariance uncertainty and 95% confidence interval width.
-10. Physical & Aerodynamic Plausibility: Athletic speed bounds (30-175 km/h) and drag consistency.
+THE 9 SCIENTIFIC VERIFICATION GATES:
+1. Calibration Validation: Perspective geometry, vanishing line consistency, valid intrinsics/extrinsics.
+2. Reprojection Validation: Mean and maximum landmark reprojection error within tolerance.
+3. Ball Observation Quality: Detection count, temporal continuity, and circularity/confidence quality.
+4. Release Confidence: Bowler hand localization and kinematic separation confidence.
+5. Depth Reconstruction Uncertainty: Condition number of ray-depth system and depth variance bounds.
+6. Trajectory Fitting Residual: Convergence of 3D ballistic optimization and pixel residual RMSE.
+7. Timestamp Validity: Strictly monotonic timestamps, positive delta time, and sufficient frame rate.
+8. Speed Uncertainty: Formal 1-sigma covariance uncertainty and 95% confidence interval width.
+9. Physical & Aerodynamic Plausibility: Athletic speed bounds (30-175 km/h) and drag consistency.
 
 STRICT PRINCIPLE:
 If ANY gate fails, the delivery is classified as NOT_MEASURED with an explicit rejection reason.
@@ -96,7 +95,6 @@ class QualityControlPipeline:
     def audit(
         self,
         video_fps: float,
-        is_camera_stable: bool,
         reprojection_report: Optional[ReprojectionReport],
         num_ball_detections: int,
         release_event: Optional[ReleaseEvent],
@@ -109,30 +107,16 @@ class QualityControlPipeline:
         mean_observation_quality: Optional[float] = None,
         camera_setup_valid: Optional[bool] = None,
         setup_rejection_reason: Optional[str] = None,
-        stumps_drift_detected: bool = False,
     ) -> QualityControlResult:
         """
-        Executes complete quality control audit across all 10 gates.
+        Executes complete quality control audit across verification gates.
         """
         checks: Dict[str, bool] = {}
         details: Dict[str, Dict[str, Any]] = {}
         failures: List[str] = []
 
         # =====================================================================
-        # Gate 1: Camera Stability Validation
-        # =====================================================================
-        stable_ok = bool(is_camera_stable) and (not bool(stumps_drift_detected))
-        checks["camera_stability"] = stable_ok
-        details["camera_stability"] = {
-            "passed": stable_ok,
-            "measured": "STABLE" if stable_ok else ("STUMPS_DRIFT" if stumps_drift_detected else "UNSTABLE"),
-            "required": "STABLE",
-        }
-        if not stable_ok:
-            failures.append(RejectionReason.CAMERA_UNSTABLE.value)
-
-        # =====================================================================
-        # Gate 2: Calibration & Mandatory Setup Validation
+        # Calibration & Mandatory Setup Validation
         # =====================================================================
         calib_ok = True
         calib_msg = "VALID"
@@ -439,7 +423,6 @@ class QualityControlPipeline:
     def audit_c1_c2(
         self,
         video_fps: float,
-        is_camera_stable: bool,
         reprojection_report: Optional[ReprojectionReport],
         num_ball_detections: int,
         trajectory_result: Optional[TrajectoryFitResult],
@@ -450,17 +433,13 @@ class QualityControlPipeline:
         mean_observation_quality: Optional[float] = None,
         camera_setup_valid: Optional[bool] = None,
         setup_rejection_reason: Optional[str] = None,
-        stumps_drift_detected: bool = False,
     ) -> Tuple[bool, Optional[str]]:
         """
         Independent C1-C2 measurement audit without any release/bowler dependency.
-        Validates camera stability, two-stump DRS calibration, reprojection quality,
-        timestamps/FPS, real ball observation density, 3D trajectory fit quality, and
-        valid C1-C2 real-detection baseline bounds.
+        Validates two-stump DRS calibration, reprojection quality, timestamps/FPS,
+        real ball observation density, 3D trajectory fit quality, and valid C1-C2
+        real-detection baseline bounds.
         """
-        if not is_camera_stable or stumps_drift_detected:
-            return False, RejectionReason.CAMERA_UNSTABLE.value
-
         if camera_setup_valid is False or camera_model is None:
             return False, (setup_rejection_reason or RejectionReason.CAMERA_CALIBRATION_FAILED.value)
         model_valid = getattr(camera_model, "is_valid", True)

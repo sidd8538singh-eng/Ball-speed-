@@ -279,7 +279,6 @@ class TestSpeed(unittest.TestCase):
         # Passing delivery
         res_pass = qc.audit(
             video_fps=120.0,
-            is_camera_stable=True,
             reprojection_report=reproj,
             num_ball_detections=10,
             release_event=release_ev,
@@ -288,20 +287,20 @@ class TestSpeed(unittest.TestCase):
         )
         self.assertEqual(res_pass.status, "MEASURED")
         self.assertTrue(res_pass.is_measured)
+        self.assertNotIn("camera_stability", res_pass.audit_checks)
 
-        # Failing delivery: camera shake detected
+        # Failing delivery: insufficient ball detections
         res_fail = qc.audit(
             video_fps=120.0,
-            is_camera_stable=False, # UNSTABLE
             reprojection_report=reproj,
-            num_ball_detections=10,
+            num_ball_detections=2,
             release_event=release_ev,
             trajectory_result=traj_res,
             release_speed_result=rel_speed
         )
         self.assertEqual(res_fail.status, "NOT_MEASURED")
         self.assertFalse(res_fail.is_measured)
-        self.assertIn("CAMERA_UNSTABLE", res_fail.rejection_reason)
+        self.assertIn("INSUFFICIENT_BALL_DETECTIONS", res_fail.rejection_reason)
 
     def test_radar_validation_metrics(self):
         """Tests independent radar evaluation: MAE, RMSE, Bias, and +-2km/h percentage."""
@@ -311,7 +310,7 @@ class TestSpeed(unittest.TestCase):
         radar.add_comparison("deliv1.mp4", 136.2, 135.0, is_measured=True) # +1.2
         radar.add_comparison("deliv2.mp4", 140.5, 141.0, is_measured=True) # -0.5
         radar.add_comparison("deliv3.mp4", 128.0, 126.5, is_measured=True) # +1.5
-        radar.add_comparison("deliv4.mp4", None, 130.0, is_measured=False, rejection_reason="CAMERA_UNSTABLE")
+        radar.add_comparison("deliv4.mp4", None, 130.0, is_measured=False, rejection_reason="INSUFFICIENT_BALL_DETECTIONS")
 
         summary = radar.compute_summary()
         self.assertEqual(summary.total_deliveries, 4)

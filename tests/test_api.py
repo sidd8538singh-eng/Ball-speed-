@@ -121,7 +121,51 @@ class TestAPI(unittest.TestCase):
         self.assertEqual(res_status.status_code, 200)
         cdata = res_status.json()
         self.assertIn("is_running", cdata)
-        self.assertIn("is_stable", cdata)
+        self.assertIn("fps", cdata)
+        self.assertNotIn("is_stable", cdata)
+        self.assertNotIn("drift_px", cdata)
+
+    def test_live_camera_ignores_camera_movement(self):
+        """Tests that frame-to-frame camera movement never invalidates live calibration."""
+        from backend.live_service import LiveCameraService
+        from calibration.camera_model import CameraModel
+        from calibration.drs_line import DRSLine
+        from drs_engine import FrameDetectionResult
+
+        svc = LiveCameraService()
+        svc.is_calibrated = True
+        svc.camera_model = CameraModel(
+            camera_matrix=np.array([[1500.0, 0.0, 640.0], [0.0, 1500.0, 360.0], [0.0, 0.0, 1.0]]),
+            dist_coeffs=np.zeros(5),
+            rvec=np.zeros(3),
+            tvec=np.array([0.0, 0.0, 3.0]),
+            image_width=1280,
+            image_height=720,
+        )
+        svc.active_drs_line = DRSLine(
+            near_point=(640.0, 620.0),
+            far_point=(640.0, 380.0),
+            real_distance_m=20.12,
+            is_valid=True,
+        )
+        svc.engine.process_frame = lambda *args, **kwargs: FrameDetectionResult(frame_index=0)
+
+        frame1 = np.zeros((360, 640, 3), dtype=np.uint8)
+        for x in range(40, 600, 60):
+            for y in range(40, 320, 60):
+                cv2.circle(frame1, (x, y), 6, (255, 255, 255), -1)
+        frame2 = cv2.warpAffine(frame1, np.float32([[1, 0, 25], [0, 1, 18]]), (640, 360))
+
+        out1 = svc.process_live_frame(frame1)
+        out2 = svc.process_live_frame(frame2)
+
+        self.assertTrue(out2["calibration_status"]["is_calibrated"])
+        self.assertEqual(out2["calibration_status"]["status"], "VALID")
+        self.assertNotIn("is_stable", out1)
+        self.assertNotIn("drift_px", out2)
+        self.assertNotIn("is_stable", out2["calibration_status"])
+        self.assertNotIn("drift_px", out2["calibration_status"])
+        self.assertTrue(svc.is_calibrated)
 
     def test_calibration_lifecycle(self):
         """Tests calibration retrieval, confirmation, and reset."""
